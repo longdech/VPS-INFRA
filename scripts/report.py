@@ -496,7 +496,7 @@ def main():
         except Exception as ex:  # một phần lỗi không làm hỏng cả báo cáo
             r.error(f"Lỗi khi thu thập {fn.__name__.replace('collect_', '')}: {ex}")
 
-    today = datetime.now().strftime("%d/%m/%Y")
+    today = datetime.now().strftime("%d/%m/%Y %H:%M")    # có giờ: 2 mail/ngày không bị Gmail gộp luồng
     title = f"Báo cáo hạ tầng {host} — {today}"
     icon = {"ok": "✅", "warn": "⚠️", "error": "❌"}[r.level]
     if args.alert:

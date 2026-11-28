@@ -130,8 +130,10 @@ drop_postgres() {
   local name="$1"
   mkdir -p "$BACKUP_DIR/dropped"
   local f="$BACKUP_DIR/dropped/${name}_$(date +%Y%m%d_%H%M%S).sql.gz"
+  ( umask 077; : > "$f" )                                  # dump chứa dữ liệu thật -> chỉ owner đọc được
   if dc exec -T postgres pg_dump -U "$POSTGRES_USER" -d "$name" 2>/dev/null | gzip > "$f" && zcat "$f" | tail -n 5 | grep -q "dump complete"; then
     ok "postgres: đã dump trước khi xoá -> backups/dropped/$(basename "$f")"
+    "$INFRA_DIR/scripts/dropped.sh" upload "$f" || true
   else
     rm -f "$f"; warn "postgres: không dump được (DB có thể không tồn tại)"
   fi

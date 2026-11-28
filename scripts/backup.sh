@@ -12,6 +12,8 @@
 #   upload -> so kích thước -> xoá file trên VPS -> giữ BACKUP_DRIVE_KEEP bản mới nhất / mỗi mục trên Drive.
 #   File upload lỗi được giữ lại local, tự dọn sau BACKUP_FAILED_KEEP_DAYS ngày.
 # Chưa có rclone: giữ file local BACKUP_LOCAL_KEEP_DAYS ngày.
+# Bản dump trước khi xoá DB (backups/dropped/): upload nếu chưa có trên Drive (giữ vĩnh viễn ở <host>/dropped/),
+#   xoá trên VPS khi đã có trên Drive và cũ hơn BACKUP_DROPPED_LOCAL_DAYS ngày — xem scripts/dropped.sh.
 #
 # Một mục lỗi không làm dừng các mục khác; exit code = 1 nếu có mục lỗi.
 # Kết quả lần chạy gần nhất: logs/backup-last.json (dùng cho mail báo cáo).
@@ -249,6 +251,13 @@ fi
 [[ "$USED" == "  " ]] && blog "Chưa có project nào dùng service — không có gì để backup"
 cleanup_local
 
+if $UPLOAD && compgen -G "$BACKUP_DIR/dropped/*.sql.gz" >/dev/null; then
+  CUR="dropped"; t0=$SECONDS
+  out="$("$INFRA_DIR/scripts/dropped.sh" sync 2>&1)"; rc=$?
+  while IFS= read -r l; do [[ -n "$l" ]] && blog "$l"; done <<<"$out"
+  record "dropped" "$([[ $rc -eq 0 ]] && echo ok || echo failed)" 0 $((SECONDS - t0)) "$(tail -1 <<<"$out")"
+fi
+
 CUR="infra"
 TOTAL=${#RESULTS[@]}
 STATUS=$([[ $FAILED -eq 0 ]] && echo ok || echo failed)
@@ -265,8 +274,9 @@ if [[ $FAILED -eq 0 ]]; then
 else
   blog "===== FAILED: $FAILED/$TOTAL mục lỗi — xem $LOG_FILE ====="
   if [[ -n "${REPORT_TO:-}" && -n "${REPORT_SMTP_PASSWORD:-}" ]]; then
-    python3 -I "$INFRA_DIR/scripts/report.py" --alert "Backup thất bại $FAILED/$TOTAL mục" >>"$LOG_FILE" 2>&1 \
-      && blog "Đã gửi mail cảnh báo" || blog "WARN: không gửi được mail cảnh báo"
+    # report.py: 0/1 = đã gửi (1 = hạ tầng có cảnh báo, luôn đúng khi backup lỗi), 2 = gửi thất bại
+    python3 -I "$INFRA_DIR/scripts/report.py" --alert "Backup thất bại $FAILED/$TOTAL mục" >>"$LOG_FILE" 2>&1
+    [[ $? -le 1 ]] && blog "Đã gửi mail cảnh báo" || blog "WARN: không gửi được mail cảnh báo"
   fi
   exit 1
 fi

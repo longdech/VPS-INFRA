@@ -5,7 +5,7 @@ Mỗi repo chỉ cần **gắn vào Docker network `infra`** và **đọc URL k�
 **Caddy** (cũng trong Docker) là cửa ngõ duy nhất ra internet: đưa app ra domain với HTTPS tự động bằng một lệnh.
 
 Kèm theo: tạo/xoá tài nguyên riêng cho từng project, backup hằng ngày lên Google Drive,
-mail báo cáo tình trạng mỗi sáng và cảnh báo khi có sự cố.
+mail báo cáo tình trạng lúc 8h và 16h mỗi ngày, cảnh báo ngay khi có sự cố.
 
 ```
                      Internet :80 / :443
@@ -20,7 +20,7 @@ mail báo cáo tình trạng mỗi sáng và cảnh báo khi có sự cố.
 │                                             └─ minio    :9000  │
 │                                                                │
 │  cron 02:00  backup ──────────────► Google Drive (5 bản)       │
-│  cron 07:00  mail báo cáo ────────► Gmail                      │
+│  cron 08:00, 16:00  mail báo cáo ─► Gmail                      │
 │                                                                │
 │  port DB/UI chỉ mở 127.0.0.1 ◄──── SSH tunnel ◄──── máy local  │
 └────────────────────────────────────────────────────────────────┘
@@ -61,7 +61,7 @@ Sau đó cấu hình [Google Drive](#cấu-hình-google-drive-một-lần), [Gma
 
 ```
 0 2 * * * /home/devops/workspace/infra/infra backup >> /home/devops/workspace/infra/logs/cron.log 2>&1
-0 7 * * * /home/devops/workspace/infra/infra report >> /home/devops/workspace/infra/logs/cron.log 2>&1
+0 8,16 * * * /home/devops/workspace/infra/infra report >> /home/devops/workspace/infra/logs/cron.log 2>&1
 ```
 
 | Service | Image | Port | Giao diện quản trị |
@@ -166,7 +166,7 @@ Mỗi service tạo tài nguyên **riêng và cách ly**:
 ```bash
 make enable shop            # menu — service đã bật hiện "(đã bật)" và bị khoá
 make enable shop rabbitmq   # hoặc chỉ định luôn
-make disable shop rabbitmq  # hỏi xác nhận; postgres được dump vào backups/dropped/ trước khi xoá
+make disable shop rabbitmq  # hỏi xác nhận; postgres được dump vào backups/dropped/ (và lên Drive) trước khi xoá
 ```
 
 `enable` chỉ tạo tài nguyên cho service mới, **giữ nguyên credentials cũ**, và in ra các biến mới để
@@ -330,6 +330,10 @@ mỗi mục là một file riêng:
 
 - Một mục lỗi không dừng các mục khác; có lỗi → **mail 🚨 gửi ngay**.
 - Upload lỗi → file giữ lại ở `backups/`, tự dọn sau 2 ngày. Chưa cấu hình rclone → chỉ lưu local 7 ngày.
+- **Bản dump trước khi xoá DB** (`make drop`, `make disable … postgres`): lưu ở `backups/dropped/<tên>_<ngày>.sql.gz`
+  và upload ngay lên `…/<host>/dropped/` trên Drive, **giữ vĩnh viễn** (không xoay vòng 5 bản). Upload lúc drop
+  bị lỗi thì backup đêm thử lại. Bản trên VPS bị xoá sau `BACKUP_DROPPED_LOCAL_DAYS` (30) ngày, và **chỉ khi đã có
+  trên Drive**.
 - `flock` chống hai lần backup chạy chồng nhau.
 - Log: `logs/backup.log` · kết quả lần gần nhất: `logs/backup-last.json`.
 
@@ -372,9 +376,9 @@ zcat rabbitmq_backup_*.json.gz | docker compose exec -T rabbitmq rabbitmqctl imp
 
 ## 7. Mail báo cáo
 
-Cron **7h sáng** gửi tới `REPORT_TO`. Tiêu đề cho biết ngay tình trạng:
+Cron **8h và 16h** mỗi ngày gửi tới `REPORT_TO`. Tiêu đề cho biết ngay tình trạng:
 
-- `[Infra vps2] ✅ OK — 28/11/2026`
+- `[Infra vps2] ✅ OK — 28/11/2026 08:00`
 - `[Infra vps2] ⚠️ 2 vấn đề — …` / `❌ 1 vấn đề — …`
 - `[Infra vps2] 🚨 Backup thất bại 1/8 mục` — gửi ngay khi backup 2h lỗi
 
@@ -419,6 +423,7 @@ Sinh bằng `make init` từ `.env.example`. File có quyền `600` và nằm tr
 | `BACKUP_DRIVE_KEEP` | `5` | Số bản giữ trên Drive cho mỗi mục |
 | `BACKUP_LOCAL_KEEP_DAYS` | `7` | Ngày giữ file local khi chưa có rclone |
 | `BACKUP_FAILED_KEEP_DAYS` | `2` | Ngày giữ file upload lỗi |
+| `BACKUP_DROPPED_LOCAL_DAYS` | `30` | Số ngày giữ bản dump trước khi xoá DB trên VPS (sau khi đã lên Drive) |
 | `BACKUP_MINIO` | `auto` | `auto` = backup bucket của project dùng minio · `false` = bỏ qua |
 | `REPORT_SMTP_HOST` / `_PORT` | `smtp.gmail.com` / `587` | SMTP gửi báo cáo |
 | `REPORT_SMTP_USER` / `_PASSWORD` | — | Gmail gửi + App Password |
@@ -454,6 +459,7 @@ infra/
 │   ├── project.sh            # new / enable / disable / drop / list / info + menu chọn
 │   ├── site.sh               # site / unsite / sites / reload / names
 │   ├── backup.sh             # backup → Google Drive
+│   ├── dropped.sh            # đưa bản dump trước khi xoá DB lên Drive
 │   ├── report.py             # mail báo cáo
 │   └── status.sh             # tình trạng dạng text
 ├── examples/

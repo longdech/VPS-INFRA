@@ -152,13 +152,13 @@ Thêm 2 dòng sau, nhớ sửa đường dẫn nếu bạn đặt repo ở chỗ
 
 ```
 0 2 * * * /home/devops/workspace/infra/infra backup >> /home/devops/workspace/infra/logs/cron.log 2>&1
-0 7 * * * /home/devops/workspace/infra/infra report >> /home/devops/workspace/infra/logs/cron.log 2>&1
+0 8,16 * * * /home/devops/workspace/infra/infra report >> /home/devops/workspace/infra/logs/cron.log 2>&1
 ```
 
 | Giờ | Việc |
 |---|---|
 | 02:00 | Backup các service đang dùng lên Google Drive, giữ 5 bản. Nếu lỗi thì gửi mail 🚨 ngay |
-| 07:00 | Gửi mail báo cáo tình trạng hạ tầng |
+| 08:00, 16:00 | Gửi mail báo cáo tình trạng hạ tầng |
 
 Không cần thêm gì để các container tự chạy lại khi VPS khởi động lại, vì chúng đã có `restart: unless-stopped` và Docker được bật cùng hệ thống.
 
