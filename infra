@@ -50,7 +50,6 @@ case "$cmd" in
         -e "s/__REDIS_PASSWORD__/$(r)/" \
         -e "s/__RABBITMQ_PASSWORD__/$(r)/" \
         -e "s/__MINIO_ROOT_PASSWORD__/$(r)/" \
-        -e "s/__PGADMIN_PASSWORD__/$(r 12)/" \
         .env.example > .env
     echo "Đã tạo .env (chmod 600). Tiếp theo: ./infra up" ;;
   up)       docker compose up -d && docker compose ps ;;
@@ -74,7 +73,7 @@ case "$cmd" in
     echo "Chạy trên máy local của bạn (giữ cửa sổ mở):"
     echo
     echo "  ssh -N \\"
-    for p in 5432 6379 5672 15672 9000 9001 5050 5540; do echo "    -L $p:127.0.0.1:$p \\"; done
+    for p in 5432 6379 5672 15672 9000 9001; do echo "    -L $p:127.0.0.1:$p \\"; done
     echo "    $USER@$ip"
     echo
     echo "Sau đó kết nối vào localhost:<port> như database chạy ở máy mình." ;;
@@ -82,10 +81,13 @@ case "$cmd" in
     set -a; source .env; set +a
     cat <<EOF
 (Qua SSH tunnel, mở trên trình duyệt máy local)
-  pgAdmin       http://localhost:5050   $PGADMIN_EMAIL / $PGADMIN_PASSWORD   (mật khẩu server postgres: $POSTGRES_PASSWORD)
-  RedisInsight  http://localhost:5540   (đã cấu hình sẵn kết nối)
   RabbitMQ      http://localhost:15672  $RABBITMQ_USER / $RABBITMQ_PASSWORD
   MinIO         http://localhost:9001   $MINIO_ROOT_USER / $MINIO_ROOT_PASSWORD
+
+Kết nối admin cho app local (DBeaver, TablePlus, Redis Insight desktop...):
+  Postgres      localhost:5432   $POSTGRES_USER / $POSTGRES_PASSWORD
+  Redis         localhost:6379   default / $REDIS_PASSWORD
+  (app của project thì dùng user riêng trong projects/<tên>.env, không dùng admin)
 EOF
     ;;
   help|-h|--help) usage ;;

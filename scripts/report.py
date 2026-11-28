@@ -295,7 +295,7 @@ def collect_projects(r):
 
 
 # ---------------------------------------------------------------- Caddy / domain
-RESERVED_NAMES = {"postgres", "redis", "rabbitmq", "minio", "caddy", "pgadmin", "redisinsight"}
+RESERVED_NAMES = {"postgres", "redis", "rabbitmq", "minio", "caddy"}
 
 
 def infra_dns_names():

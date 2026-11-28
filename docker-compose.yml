@@ -1,4 +1,4 @@
-# Hạ tầng dùng chung: Postgres, Redis, RabbitMQ, MinIO (+ pgAdmin, RedisInsight) và Caddy (reverse proxy)
+# Hạ tầng dùng chung: Postgres, Redis, RabbitMQ, MinIO và Caddy (reverse proxy)
 # Các repo app gắn vào network "infra" và kết nối bằng tên service.
 # Port chỉ bind vào ${BIND_IP} (mặc định 127.0.0.1) -> truy cập từ máy local qua SSH tunnel.
 # Riêng Caddy publish 80/443 ra internet; app KHÔNG tự publish port — đi qua Caddy (make site ...).
@@ -20,8 +20,6 @@ volumes:
   redis_data:
   rabbitmq_data:
   minio_data:
-  pgadmin_data:
-  redisinsight_data:
   caddy_data:      # chứng chỉ Let's Encrypt — KHÔNG xoá (mất là phải xin lại, dễ dính rate limit)
   caddy_config:
 
@@ -112,41 +110,6 @@ services:
       timeout: 5s
       retries: 5
 
-  pgadmin:
-    <<: *restart
-    image: dpage/pgadmin4:latest
-    container_name: infra-pgadmin
-    environment:
-      PGADMIN_DEFAULT_EMAIL: ${PGADMIN_EMAIL}
-      PGADMIN_DEFAULT_PASSWORD: ${PGADMIN_PASSWORD}
-      PGADMIN_CONFIG_SERVER_MODE: "True"
-      PGADMIN_SERVER_JSON_FILE: /pgadmin4/servers.json
-    volumes:
-      - pgadmin_data:/var/lib/pgadmin
-      - ./config/pgadmin/servers.json:/pgadmin4/servers.json:ro
-    ports:
-      - "${BIND_IP}:5050:80"
-    networks: [infra]
-    depends_on:
-      postgres: { condition: service_healthy }
-
-  redisinsight:
-    <<: *restart
-    image: redis/redisinsight:latest
-    container_name: infra-redisinsight
-    environment:
-      RI_REDIS_HOST: redis
-      RI_REDIS_PORT: "6379"
-      RI_REDIS_ALIAS: infra-redis
-      RI_REDIS_USERNAME: default
-      RI_REDIS_PASSWORD: ${REDIS_PASSWORD}
-    volumes:
-      - redisinsight_data:/data
-    ports:
-      - "${BIND_IP}:5540:5540"
-    networks: [infra]
-    depends_on:
-      redis: { condition: service_healthy }
 
   caddy:
     <<: *restart

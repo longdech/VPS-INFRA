@@ -66,10 +66,11 @@ Sau đó cấu hình [Google Drive](#cấu-hình-google-drive-một-lần), [Gma
 
 | Service | Image | Port | Giao diện quản trị |
 |---------|-------|------|--------------------|
-| PostgreSQL 17 | `postgres:17-alpine` | 5432 | pgAdmin — 5050 |
-| Redis 8 | `redis:8-alpine` | 6379 | RedisInsight — 5540 |
+| PostgreSQL 17 | `postgres:17-alpine` | 5432 | app local (DBeaver, TablePlus…) |
+| Redis 8 | `redis:8-alpine` | 6379 | app local (Redis Insight desktop…) |
 | RabbitMQ 4 | `rabbitmq:4-management-alpine` | 5672 | có sẵn — 15672 |
 | MinIO | `pgsty/minio` ¹ | 9000 | có sẵn — 9001 |
+| Caddy 2 | `caddy:2.11.9-alpine` | 80, 443 (public) | — |
 
 ¹ Image chính thức `minio/minio` đã bị gỡ khỏi Docker Hub; `pgsty/minio` là bản fork cộng đồng, tương thích S3, còn console và `mc`.
 
@@ -207,7 +208,7 @@ Mọi repo nằm chung network `infra`, nên **tên trùng sẽ làm kết nối
 vào đó thay vì Redis của infra.
 
 - Mỗi container đặt `container_name` riêng có tiền tố project: `shop-app`, `shop-worker`, `blog-app`.
-- **Cấm** dùng các tên: `postgres`, `redis`, `rabbitmq`, `minio`, `caddy`, `pgadmin`, `redisinsight`.
+- **Cấm** dùng các tên: `postgres`, `redis`, `rabbitmq`, `minio`, `caddy`.
   Repo cần Redis riêng thì đặt tên khác và không gắn nó vào network `infra`.
 - Kiểm tra bằng `make names`. `make site` từ chối upstream bị trùng tên; mail báo cáo hằng ngày cũng cảnh báo.
 
@@ -289,19 +290,18 @@ Từ máy local dùng SSH tunnel (`make tunnel` in đủ lệnh):
 
 ```bash
 ssh -N -L 5432:127.0.0.1:5432 -L 6379:127.0.0.1:6379 -L 5672:127.0.0.1:5672 \
-       -L 15672:127.0.0.1:15672 -L 9000:127.0.0.1:9000 -L 9001:127.0.0.1:9001 \
-       -L 5050:127.0.0.1:5050 -L 5540:127.0.0.1:5540 devops@<server-ip>
+       -L 15672:127.0.0.1:15672 -L 9000:127.0.0.1:9000 -L 9001:127.0.0.1:9001 devops@<server-ip>
 ```
 
 Giữ cửa sổ đó mở, rồi trên máy local:
 
-- **DBeaver / TablePlus / DataGrip:** kết nối `localhost:5432` (credentials trong `projects/<tên>.env`, đổi host thành `localhost`)
-- **Giao diện web** (tài khoản: `make ui`):
+- **Postgres** (DBeaver / TablePlus / DataGrip): `localhost:5432`
+- **Redis** (Redis Insight desktop / Another Redis Desktop Manager): `localhost:6379`
+- Credentials: của project trong `projects/<tên>.env` (đổi host thành `localhost`); tài khoản admin: `make ui`
+- **Giao diện web** có sẵn trong service:
 
 | Giao diện | URL |
 |-----------|-----|
-| pgAdmin | http://localhost:5050 |
-| RedisInsight | http://localhost:5540 |
 | RabbitMQ | http://localhost:15672 |
 | MinIO Console | http://localhost:9001 |
 
@@ -414,7 +414,6 @@ Sinh bằng `make init` từ `.env.example`. File có quyền `600` và nằm tr
 | `REDIS_PASSWORD` | random | Mật khẩu user `default` (admin) của Redis |
 | `RABBITMQ_USER` / `_PASSWORD` | `admin` / random | Admin RabbitMQ |
 | `MINIO_ROOT_USER` / `_PASSWORD` | `admin` / random | Root MinIO |
-| `PGADMIN_EMAIL` / `_PASSWORD` | `admin@infra.dev` / random | Đăng nhập pgAdmin |
 | `BACKUP_RCLONE_REMOTE` | `gdrive:infra_backups` | Thư mục gốc trên Drive |
 | `BACKUP_HOST_LABEL` | `vps2` | Thư mục con theo server |
 | `BACKUP_DRIVE_KEEP` | `5` | Số bản giữ trên Drive cho mỗi mục |
@@ -449,8 +448,7 @@ infra/
 │   ├── redis/start.sh        # đồng bộ mật khẩu admin vào ACL khi khởi động
 │   ├── caddy/Caddyfile       # cấu hình chung (nén, log, 404 mặc định) — không thêm site vào đây
 │   ├── caddy/start.sh        # sinh dòng email ACME rồi chạy Caddy
-│   ├── caddy/sites/*.caddy   # mỗi domain một file (make site)
-│   └── pgadmin/servers.json  # khai báo sẵn server postgres trong pgAdmin
+│   └── caddy/sites/*.caddy   # mỗi domain một file (make site)
 ├── scripts/
 │   ├── lib.sh                # hàm dùng chung
 │   ├── project.sh            # new / enable / disable / drop / list / info + menu chọn
@@ -466,7 +464,7 @@ infra/
 ```
 
 Dữ liệu nằm trong Docker volume `infra_postgres_data`, `infra_redis_data`, `infra_rabbitmq_data`,
-`infra_minio_data`, `infra_pgadmin_data`, `infra_redisinsight_data`, `infra_caddy_data` (chứng chỉ HTTPS).
+`infra_minio_data`, `infra_caddy_data` (chứng chỉ HTTPS).
 
 ---
 
