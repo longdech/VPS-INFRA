@@ -1,25 +1,37 @@
 # Ví dụ docker-compose.yml đặt trong repo app.
-# 1) Trên server: cd infra && ./infra new shop
-# 2) Copy credentials:  cp ~/workspace/infra/projects/shop.env ~/workspace/shop/.env
-# 3) Trong repo app:    docker compose up -d --build
+# 1) Trên server:      make new shop
+# 2) Copy credentials: cp ~/workspace/infra/projects/shop.env ~/workspace/shop/.env
+# 3) Trong repo app:   docker compose up -d --build
+# 4) Ra domain:        make site shop.example.com shop-app:3000     (chạy trong ~/workspace/infra)
+#
+# QUY ƯỚC TÊN (mọi repo dùng chung network "infra"):
+#   - Mỗi container đặt container_name riêng, có tiền tố tên project: shop-app, shop-worker...
+#   - KHÔNG đặt tên service/container trùng: postgres, redis, rabbitmq, minio, caddy, pgadmin, redisinsight
+#     (nếu repo cần redis riêng thì đặt tên khác và KHÔNG gắn nó vào network infra)
+#   - Kiểm tra: make names
+#
+# KHÔNG publish port (ports: "3000:3000") — Docker vượt qua ufw, app sẽ lộ ra internet.
+# Ra ngoài thì đi qua Caddy (make site). Cần gọi thử từ chính VPS thì chỉ bind 127.0.0.1:
+#   ports: ["127.0.0.1:3000:3000"]
 
 services:
   app:
     build: .
+    container_name: shop-app        # tên Caddy dùng để gọi tới: make site <domain> shop-app:3000
     restart: unless-stopped
-    env_file: .env            # chứa DATABASE_URL, REDIS_URL, AMQP_URL, S3_*, SMTP_*
+    env_file: .env                  # DATABASE_URL, REDIS_URL, AMQP_URL, S3_*...
     networks: [infra]
-    # Nếu app cần public ra ngoài (sau này nên đặt sau reverse proxy):
-    # ports:
-    #   - "3000:3000"
+    # App nằm sau Caddy: tin header X-Forwarded-For/Proto để lấy IP thật của client và biết là HTTPS
+    #   Express: app.set('trust proxy', true) · Django: SECURE_PROXY_SSL_HEADER · Laravel: TrustProxies
 
-  # worker dùng chung image, cùng .env
+  # worker dùng chung image, cùng .env — không cần ra domain
   # worker:
   #   build: .
+  #   container_name: shop-worker
   #   command: ["npm", "run", "worker"]
   #   env_file: .env
   #   networks: [infra]
 
 networks:
   infra:
-    external: true            # network do infra/ tạo ra
+    external: true                  # network do infra/ tạo ra

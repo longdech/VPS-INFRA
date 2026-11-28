@@ -12,7 +12,7 @@ Checklist để dựng repo `infra` trên một VPS mới (hoặc dựng lại k
 | CPU | 2 vCPU | 4 vCPU+ | |
 | RAM | 4 GB | 8 GB+ | Riêng infra lúc rảnh dùng khoảng **0,8–1,2 GB**; phần còn lại cho các app |
 | Ổ đĩa | 40 GB SSD | 100 GB+ SSD | Image Docker khoảng 4 GB + dữ liệu database + chỗ trống cho file backup tạm |
-| Mạng | IP public, mở **cổng 22 (SSH)** chiều vào | | Không cần mở thêm cổng nào chiều vào |
+| Mạng | IP public, mở chiều vào **cổng 22 (SSH)**, **80, 443 (TCP) và 443 (UDP)** | | 80/443 cho Caddy (website + xin chứng chỉ Let's Encrypt). Mở ở firewall của nhà cung cấp VPS nếu có |
 
 Cần cho phép kết nối **chiều ra** tới:
 
@@ -22,6 +22,7 @@ Cần cho phép kết nối **chiều ra** tới:
 | Google Drive API (`www.googleapis.com`) | 443 | Upload backup |
 | `smtp.gmail.com` | 587 | Gửi mail báo cáo |
 | `downloads.rclone.org` | 443 | Cài rclone (chỉ một lần) |
+| Let's Encrypt (`acme-v02.api.letsencrypt.org`) | 443 | Caddy xin và gia hạn chứng chỉ HTTPS |
 
 ---
 
@@ -39,7 +40,8 @@ Cần cho phép kết nối **chiều ra** tới:
 | util-linux (`flock`), gzip, tar, cron | — | Khoá chống chạy trùng, nén, lập lịch | Có sẵn trên Ubuntu |
 | rclone | 1.76 | Upload backup lên Google Drive | Cài vào `~/.local/bin` (mục 3), không cần sudo |
 
-Không cần cài PostgreSQL, Redis, RabbitMQ hay MinIO trên máy, vì tất cả đều chạy trong Docker.
+Không cần cài PostgreSQL, Redis, RabbitMQ, MinIO hay **nginx/Caddy** trên máy, vì tất cả đều chạy trong Docker.
+Nếu máy đã có sẵn nginx hoặc apache chiếm cổng 80/443 thì phải gỡ hoặc tắt trước (`sudo systemctl disable --now nginx`).
 
 ---
 
@@ -117,7 +119,17 @@ Làm theo [README → Cấu hình Google Drive](README.md#cấu-hình-google-dri
 
 ---
 
-## 6. Cấu hình mail báo cáo
+## 6. Domain (khi có app cần ra internet)
+
+1. Trỏ bản ghi **A** của domain về IP VPS.
+2. (Khuyến nghị) điền `ACME_EMAIL=` trong `.env` rồi `make up`.
+3. `make site shop.example.com shop-app:3000`, rồi mở `https://shop.example.com`.
+
+Chi tiết: [README → Domain & HTTPS](README.md#4-domain--https-caddy).
+
+---
+
+## 7. Cấu hình mail báo cáo
 
 1. Tài khoản Gmail dùng để gửi phải bật Xác minh 2 bước, rồi tạo **App Password** tại https://myaccount.google.com/apppasswords.
 2. Sửa `.env`:
@@ -130,7 +142,7 @@ Làm theo [README → Cấu hình Google Drive](README.md#cấu-hình-google-dri
 
 ---
 
-## 7. Lập lịch (cron)
+## 8. Lập lịch (cron)
 
 ```bash
 crontab -e
@@ -152,7 +164,7 @@ Không cần thêm gì để các container tự chạy lại khi VPS khởi đ�
 
 ---
 
-## 8. Kiểm tra sau khi dựng
+## 9. Kiểm tra sau khi dựng
 
 ```bash
 make ps                                  # các container đều running / healthy
@@ -160,11 +172,14 @@ make new smoke --services postgres,redis # tạo thử một project
 make backup                              # phải ra "Xong: N/N mục OK", và file xuất hiện trên Drive
 make report                              # phải nhận được mail "✅ OK"
 make drop smoke                          # xoá project thử
+curl -s -o /dev/null -w '%{http_code}\n' http://<ip-vps>/   # từ máy local: phải ra 404 (Caddy đang trả lời)
+make names                               # không có tên trùng
 crontab -l                               # có đủ 2 dòng backup và report
 ```
 
 - [ ] Docker và Compose chạy được mà không cần sudo
-- [ ] `make ps`: các container đều healthy
+- [ ] `make ps`: các container đều healthy (gồm `caddy`)
+- [ ] Từ máy local, `http://<ip-vps>/` trả 404 (cổng 80 đã mở)
 - [ ] `rclone lsd gdrive:` liệt kê được thư mục
 - [ ] `make backup` có file trên `gdrive:infra_backups/<host>/`
 - [ ] `make report` gửi được mail tới hộp thư
@@ -173,7 +188,7 @@ crontab -l                               # có đủ 2 dòng backup và report
 
 ---
 
-## 9. Những thứ cần giữ / sao lưu ngoài server
+## 10. Những thứ cần giữ / sao lưu ngoài server
 
 Mất các file dưới đây thì không khôi phục lại được bằng backup trên Drive:
 
@@ -181,6 +196,7 @@ Mất các file dưới đây thì không khôi phục lại được bằng bac
 |---|---|
 | `.env` | Mật khẩu admin của mọi service, cấu hình Gmail |
 | `projects/*.env` | Credentials của từng project mà các app đang dùng |
+| Volume `infra_caddy_data` | Chứng chỉ HTTPS. Mất thì Caddy tự xin lại, nhưng xin lại nhiều lần dễ bị Let's Encrypt chặn vài ngày. **Không** `docker volume rm` |
 | `~/.config/rclone/rclone.conf` | Token Google Drive. Mất thì chỉ cần chạy lại `rclone config`, nhưng **không được để lộ** |
 
 Dữ liệu (database, Redis, RabbitMQ, MinIO) đã được backup lên Drive mỗi ngày.

@@ -25,6 +25,13 @@ Usage: ./infra <lệnh> [tham số]
   list                  Bảng project × service
   info <name>           Service + credentials của project
 
+  site <domain> <app:port>  Đưa app ra domain qua Caddy (HTTPS tự động)
+                        upstream "host:3000" = app chạy thẳng trên host (pm2...)
+  unsite <domain>       Gỡ domain
+  sites                 Danh sách domain + trạng thái upstream
+  reload                Kiểm tra cú pháp Caddy rồi nạp lại (sau khi sửa tay sites/*.caddy)
+  names                 Kiểm tra tên container trùng trong network infra
+
   backup                Backup các service đang dùng -> Google Drive
   status                Tình trạng hạ tầng (text)
   report [--print|--html FILE|--alert "..."]  Gửi mail báo cáo
@@ -54,6 +61,11 @@ case "$cmd" in
   pull)     docker compose pull && docker compose up -d ;;
   new|enable|disable|drop|list|info|used) "$S/project.sh" "$cmd" "$@" ;;
   env)      "$S/project.sh" info "$@" ;;
+  site)     "$S/site.sh" add "$@" ;;
+  unsite)   "$S/site.sh" rm "$@" ;;
+  sites)    "$S/site.sh" list ;;
+  reload)   "$S/site.sh" reload ;;
+  names)    "$S/site.sh" names ;;
   report)   python3 -I "$S/report.py" "$@" ;;
   backup)   "$S/backup.sh" ;;
   status)   "$S/status.sh" ;;

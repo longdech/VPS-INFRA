@@ -5,6 +5,7 @@
 #   make enable shop minio rabbitmq
 #   make disable shop minio
 #   make logs postgres
+#   make site shop.example.com shop-app:3000
 
 INFRA := ./infra
 .DEFAULT_GOAL := help
@@ -16,7 +17,7 @@ NAME := $(firstword $(ARGS))
 
 need-name = @test -n "$(NAME)" || { echo "Thiếu tên project: make $@ <tên>"; exit 1; }
 
-.PHONY: help init up down restart ps logs pull new enable disable drop list info backup status report report-preview tunnel ui
+.PHONY: help init up down restart ps logs pull new enable disable drop list info backup status report report-preview tunnel ui site unsite sites reload names
 
 help: ## Danh sách lệnh
 	@echo "Dùng: make <lệnh> [tham số]"; echo
@@ -56,6 +57,20 @@ list: ## Bảng project × service
 info: ## Service + credentials: make info <tên>
 	$(need-name)
 	@$(INFRA) info $(NAME)
+
+# ---------- Domain (Caddy)
+site: ## Đưa app ra domain: make site <domain> <container>:<port>
+	@test -n "$(word 2,$(ARGS))" || { echo "Dùng: make site <domain[,domain2]> <container>:<port>   (vd: make site shop.example.com shop-app:3000)"; exit 1; }
+	@$(INFRA) site $(ARGS)
+unsite: ## Gỡ domain: make unsite <domain>
+	$(need-name)
+	@$(INFRA) unsite $(NAME)
+sites: ## Danh sách domain + trạng thái upstream
+	@$(INFRA) sites
+reload: ## Kiểm tra rồi nạp lại cấu hình Caddy (sau khi sửa tay)
+	@$(INFRA) reload
+names: ## Kiểm tra tên container trùng trong network infra
+	@$(INFRA) names
 
 # ---------- Vận hành
 backup: ## Backup service đang dùng lên Google Drive

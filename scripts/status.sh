@@ -42,3 +42,6 @@ PY
 else
   echo "(chưa có)"
 fi
+echo
+echo "## Domain (Caddy)"
+"$INFRA_DIR/scripts/site.sh" list

@@ -2,22 +2,27 @@
 
 Bộ **PostgreSQL · Redis · RabbitMQ · MinIO** chạy bằng Docker trên một server, dùng chung cho nhiều repo.
 Mỗi repo chỉ cần **gắn vào Docker network `infra`** và **đọc URL kết nối từ `.env`** — không tự dựng database.
+**Caddy** (cũng trong Docker) là cửa ngõ duy nhất ra internet: đưa app ra domain với HTTPS tự động bằng một lệnh.
 
 Kèm theo: tạo/xoá tài nguyên riêng cho từng project, backup hằng ngày lên Google Drive,
 mail báo cáo tình trạng mỗi sáng và cảnh báo khi có sự cố.
 
 ```
+                     Internet :80 / :443
+                              │
 ┌────────────────────────── server ──────────────────────────────┐
-│                                                                │
-│  repo shop (container) ──┐                  ┌─ postgres :5432  │
-│  repo api  (container) ──┼─ network "infra" ┼─ redis    :6379  │
-│  repo blog (container) ──┘                  ├─ rabbitmq :5672  │
+│                         ┌───▼───┐                              │
+│                         │ caddy │  (HTTPS tự động)             │
+│                         └───┬───┘                              │
+│  shop-app (container) ──┐   │               ┌─ postgres :5432  │
+│  api-app  (container) ──┼───┴ network infra ┼─ redis    :6379  │
+│  blog-app (container) ──┘                   ├─ rabbitmq :5672  │
 │                                             └─ minio    :9000  │
 │                                                                │
 │  cron 02:00  backup ──────────────► Google Drive (5 bản)       │
 │  cron 07:00  mail báo cáo ────────► Gmail                      │
 │                                                                │
-│  mọi port chỉ mở trên 127.0.0.1 ◄─── SSH tunnel ◄─── máy local │
+│  port DB/UI chỉ mở 127.0.0.1 ◄──── SSH tunnel ◄──── máy local  │
 └────────────────────────────────────────────────────────────────┘
 ```
 
@@ -28,13 +33,14 @@ mail báo cáo tình trạng mỗi sáng và cảnh báo khi có sự cố.
 1. [Cài đặt lần đầu](#1-cài-đặt-lần-đầu)
 2. [Lệnh](#2-lệnh)
 3. [Tạo project và đưa repo lên chạy](#3-tạo-project-và-đưa-repo-lên-chạy)
-4. [Kết nối từ máy local](#4-kết-nối-từ-máy-local)
-5. [Backup](#5-backup)
-6. [Mail báo cáo](#6-mail-báo-cáo)
-7. [Cấu hình (.env)](#7-cấu-hình-env)
-8. [Cấu trúc thư mục](#8-cấu-trúc-thư-mục)
-9. [Xử lý sự cố](#9-xử-lý-sự-cố)
-10. [Bảo mật](#10-bảo-mật)
+4. [Domain & HTTPS (Caddy)](#4-domain--https-caddy)
+5. [Kết nối từ máy local](#5-kết-nối-từ-máy-local)
+6. [Backup](#6-backup)
+7. [Mail báo cáo](#7-mail-báo-cáo)
+8. [Cấu hình (.env)](#8-cấu-hình-env)
+9. [Cấu trúc thư mục](#9-cấu-trúc-thư-mục)
+10. [Xử lý sự cố](#10-xử-lý-sự-cố)
+11. [Bảo mật](#11-bảo-mật)
 
 ---
 
@@ -87,6 +93,11 @@ Chạy trong thư mục repo bằng `make <lệnh>`, hoặc ở bất kỳ đâu
 | `make drop shop` | `infra drop shop` | Xoá project |
 | `make list` | `infra list` | Bảng project × service |
 | `make info shop` | `infra info shop` | Service + credentials của project |
+| `make site shop.example.com shop-app:3000` | `infra site …` | Đưa app ra domain (HTTPS tự động) |
+| `make unsite shop.example.com` | `infra unsite …` | Gỡ domain |
+| `make sites` | `infra sites` | Danh sách domain + app có đang chạy không |
+| `make reload` | `infra reload` | Kiểm tra rồi nạp lại Caddy sau khi sửa tay |
+| `make names` | `infra names` | Kiểm tra tên container trùng trong network `infra` |
 | `make backup` | `infra backup` | Backup ngay |
 | `make report` | `infra report` | Gửi mail báo cáo ngay |
 | `make report-preview` | `infra report --html f.html` | Lưu báo cáo HTML, không gửi |
@@ -176,9 +187,11 @@ docker compose up -d --build
 services:
   app:
     build: .
+    container_name: shop-app     # tên riêng, có tiền tố project
     restart: unless-stopped
     env_file: .env
     networks: [infra]
+    # KHÔNG có "ports:" — ra internet đi qua Caddy (mục 4)
 
 networks:
   infra:
@@ -187,9 +200,89 @@ networks:
 
 App kết nối bằng **tên service** (`postgres`, `redis`, `rabbitmq`, `minio`), không cần IP.
 
+### Quy ước tên container
+
+Mọi repo nằm chung network `infra`, nên **tên trùng sẽ làm kết nối nhầm chỗ**: hai repo cùng có service
+`app` thì tên `app` trỏ tới cả hai container; một repo tự có service `redis` thì app khác có thể nối nhầm
+vào đó thay vì Redis của infra.
+
+- Mỗi container đặt `container_name` riêng có tiền tố project: `shop-app`, `shop-worker`, `blog-app`.
+- **Cấm** dùng các tên: `postgres`, `redis`, `rabbitmq`, `minio`, `caddy`, `pgadmin`, `redisinsight`.
+  Repo cần Redis riêng thì đặt tên khác và không gắn nó vào network `infra`.
+- Kiểm tra bằng `make names`. `make site` từ chối upstream bị trùng tên; mail báo cáo hằng ngày cũng cảnh báo.
+
 ---
 
-## 4. Kết nối từ máy local
+## 4. Domain & HTTPS (Caddy)
+
+Caddy chạy trong Docker cùng infra, là container **duy nhất** mở cổng `80` và `443` (cả `443/udp` cho HTTP/3)
+ra internet. App không publish port; Caddy gọi tới app bằng tên container qua network `infra`.
+
+```bash
+make site shop.example.com shop-app:3000                     # một domain
+make site shop.example.com,www.shop.example.com shop-app:3000 # nhiều domain cho một app
+make site http://shop.example.com shop-app:3000              # chỉ HTTP (test khi chưa trỏ DNS)
+make sites                                                   # domain → app, app có đang chạy không
+make unsite shop.example.com
+```
+
+`make site` làm các việc sau:
+
+1. Kiểm tra app: có đúng **một** container mang tên đó trong network `infra` (chưa chạy thì cảnh báo,
+   trùng tên thì từ chối).
+2. Ghi `config/caddy/sites/<domain>.caddy`, mỗi domain một file, có trong git.
+3. `caddy validate` → nếu lỗi thì **hoàn tác**, site khác không bị ảnh hưởng → `caddy reload` (không gián đoạn).
+
+**Trước khi bật HTTPS:** bản ghi A của domain trỏ về IP VPS, và firewall của nhà cung cấp VPS mở cổng
+80 và 443. Caddy tự xin chứng chỉ Let's Encrypt ở request đầu tiên và tự gia hạn. Chứng chỉ nằm trong
+volume `infra_caddy_data` — **không xoá volume này**: mất nó Caddy phải xin lại, dễ dính giới hạn 5 chứng
+chỉ trùng mỗi tuần của Let's Encrypt và HTTPS sẽ chết vài ngày. Nên điền `ACME_EMAIL` trong `.env` để
+nhận thông báo từ Let's Encrypt.
+
+Mọi site dùng chung snippet `common`: nén `zstd`/`gzip` và access log ra stdout (Docker giới hạn 10 MB × 3,
+xem bằng `make logs caddy`). WebSocket chạy sẵn, không cần cấu hình.
+
+### Sửa tay cấu hình
+
+Thêm header, giới hạn IP, basic auth… → sửa trực tiếp `config/caddy/sites/<domain>.caddy`, rồi:
+
+```bash
+make reload      # validate trước; cấu hình lỗi thì KHÔNG nạp, site đang chạy vẫn giữ nguyên
+```
+
+### IP thật của client
+
+Caddy gửi kèm `X-Forwarded-For` và `X-Forwarded-Proto`. App phải tin các header này (Express:
+`app.set('trust proxy', true)`; Django: `SECURE_PROXY_SSL_HEADER`; Laravel: `TrustProxies`).
+Chỉ an toàn khi app **không** publish port, vì khi đó mọi request đều đi qua Caddy.
+VPS hiện chỉ có IPv4 nên IP thật được giữ nguyên. Nếu sau này bật IPv6, cần thử lại vì docker-proxy có thể làm mất IP thật.
+
+### App không chạy bằng Docker (pm2, systemd…)
+
+```bash
+make site api.example.com host:3000      # Caddy gọi host.docker.internal:3000
+```
+
+`host.docker.internal` là địa chỉ bridge `docker0` (`172.17.0.1`), **không phải** `127.0.0.1`. Container
+không gọi được app chỉ bind `127.0.0.1`. Chọn một trong hai:
+
+- **Khuyến nghị:** app bind `172.17.0.1:3000`. Địa chỉ này là nội bộ, internet không vào được.
+- Hoặc bind `0.0.0.0:3000` rồi chặn cổng 3000 chiều vào bằng ufw. Port mở thẳng trên host thì ufw
+  có hiệu lực, khác với port do Docker publish.
+
+Nếu ufw đang bật với `default deny incoming`, phải cho phép network `infra` gọi vào:
+`sudo ufw allow from $(docker network inspect infra -f '{{(index .IPAM.Config 0).Subnet}}') to any port 3000 proto tcp`.
+
+### Lưu ý khi vận hành
+
+- `make down` / `make pull` dừng cả Caddy → **mọi website tạm chết** trong lúc đó.
+  Chỉ thao tác một service thì dùng `make restart caddy` hoặc `make restart postgres`;
+  `make up` chỉ tạo lại container nào có thay đổi.
+- Nâng cấp Caddy: sửa tag image (đang ghim `caddy:2.11.9-alpine`) trong `docker-compose.yml` → `make up`.
+
+---
+
+## 5. Kết nối từ máy local
 
 Mọi port chỉ mở trên `127.0.0.1` của server — từ ngoài internet không truy cập được.
 Từ máy local dùng SSH tunnel (`make tunnel` in đủ lệnh):
@@ -217,7 +310,7 @@ Giữ cửa sổ đó mở, rồi trên máy local:
 
 ---
 
-## 5. Backup
+## 6. Backup
 
 Cron chạy **2h sáng** hằng ngày (`make backup` để chạy tay). Chỉ backup service **đang có project dùng**,
 mỗi mục là một file riêng:
@@ -277,7 +370,7 @@ zcat rabbitmq_backup_*.json.gz | docker compose exec -T rabbitmq rabbitmqctl imp
 
 ---
 
-## 6. Mail báo cáo
+## 7. Mail báo cáo
 
 Cron **7h sáng** gửi tới `REPORT_TO`. Tiêu đề cho biết ngay tình trạng:
 
@@ -307,14 +400,16 @@ lỗi ghi đĩa · queue tồn ≥ 1000 message hoặc có message mà không c�
 
 ---
 
-## 7. Cấu hình (.env)
+## 8. Cấu hình (.env)
 
 Sinh bằng `make init` từ `.env.example`. File có quyền `600` và nằm trong `.gitignore`.
 
 | Biến | Mặc định | Ý nghĩa |
 |------|----------|---------|
-| `BIND_IP` | `127.0.0.1` | IP bind các port (`0.0.0.0` = mở public) |
+| `BIND_IP` | `127.0.0.1` | IP bind các port DB/UI (`0.0.0.0` = mở public) |
 | `TZ` | `Asia/Ho_Chi_Minh` | Múi giờ container |
+| `PUBLIC_IP` | `0.0.0.0` | IP mà Caddy lắng nghe 80/443 |
+| `ACME_EMAIL` | — | Email nhận thông báo Let's Encrypt (để trống được) |
 | `POSTGRES_USER` / `_PASSWORD` | `admin` / random | Tài khoản admin Postgres |
 | `REDIS_PASSWORD` | random | Mật khẩu user `default` (admin) của Redis |
 | `RABBITMQ_USER` / `_PASSWORD` | `admin` / random | Admin RabbitMQ |
@@ -333,13 +428,14 @@ Sinh bằng `make init` từ `.env.example`. File có quyền `600` và nằm tr
 | `REPORT_DISK_WARN` / `REPORT_MEM_WARN` | `80` / `90` | Ngưỡng cảnh báo % đĩa / RAM |
 | `REPORT_QUEUE_WARN` | `1000` | Ngưỡng message tồn trong queue |
 | `REPORT_BACKUP_MAX_AGE_HOURS` | `26` | Backup cũ hơn mức này → cảnh báo |
+| `REPORT_CERT_WARN_DAYS` | `14` | Chứng chỉ HTTPS còn ít hơn N ngày → cảnh báo |
 
 Đổi biến của container (`BIND_IP`…) → `make up` để áp dụng. Lưu ý: mật khẩu admin Postgres /
 RabbitMQ / MinIO chỉ được đặt **khi khởi tạo volume lần đầu** — đổi sau đó phải đổi cả bên trong service.
 
 ---
 
-## 8. Cấu trúc thư mục
+## 9. Cấu trúc thư mục
 
 ```
 infra/
@@ -351,10 +447,14 @@ infra/
 │   ├── postgres/init.sql     # chặn user thường vào DB hệ thống
 │   ├── redis/redis.conf      # persistence, maxmemory, ACL file
 │   ├── redis/start.sh        # đồng bộ mật khẩu admin vào ACL khi khởi động
+│   ├── caddy/Caddyfile       # cấu hình chung (nén, log, 404 mặc định) — không thêm site vào đây
+│   ├── caddy/start.sh        # sinh dòng email ACME rồi chạy Caddy
+│   ├── caddy/sites/*.caddy   # mỗi domain một file (make site)
 │   └── pgadmin/servers.json  # khai báo sẵn server postgres trong pgAdmin
 ├── scripts/
 │   ├── lib.sh                # hàm dùng chung
 │   ├── project.sh            # new / enable / disable / drop / list / info + menu chọn
+│   ├── site.sh               # site / unsite / sites / reload / names
 │   ├── backup.sh             # backup → Google Drive
 │   ├── report.py             # mail báo cáo
 │   └── status.sh             # tình trạng dạng text
@@ -366,11 +466,11 @@ infra/
 ```
 
 Dữ liệu nằm trong Docker volume `infra_postgres_data`, `infra_redis_data`, `infra_rabbitmq_data`,
-`infra_minio_data`, `infra_pgadmin_data`, `infra_redisinsight_data`.
+`infra_minio_data`, `infra_pgadmin_data`, `infra_redisinsight_data`, `infra_caddy_data` (chứng chỉ HTTPS).
 
 ---
 
-## 9. Xử lý sự cố
+## 10. Xử lý sự cố
 
 | Triệu chứng | Cách xử lý |
 |-------------|-----------|
@@ -381,14 +481,21 @@ Dữ liệu nằm trong Docker volume `infra_postgres_data`, `infra_redis_data`,
 | `Gửi mail thất bại: sai REPORT_SMTP_USER / PASSWORD` | Phải dùng App Password, không phải mật khẩu Gmail |
 | Mail báo backup quá 26 giờ | Cron không chạy — xem `crontab -l` và `logs/cron.log` |
 | Container restart liên tục | `make logs <service>` |
+| Domain trả **502** | App chưa chạy hoặc sai tên/port → `make sites`; kiểm tra `container_name` và port app lắng nghe |
+| Không có HTTPS / lỗi chứng chỉ | DNS chưa trỏ về VPS hoặc cổng 80/443 bị chặn ở firewall nhà cung cấp → `make logs caddy` |
+| App thấy IP client là `172.18.x.x` | App chưa tin `X-Forwarded-For` (xem mục 4), hoặc request đi qua `127.0.0.1` thay vì domain |
+| App kết nối nhầm Redis/Postgres | Có container khác trùng tên → `make names` |
 
 ---
 
-## 10. Bảo mật
+## 11. Bảo mật
 
 - **Bí mật không commit:** `.env`, `projects/*.env` (quyền `600`, đã có trong `.gitignore`).
   Nên lưu bản sao vào password manager.
 - `~/.config/rclone/rclone.conf` chứa token truy cập **toàn bộ Google Drive** của tài khoản — không copy đi nơi khác.
-- Port chỉ bind `127.0.0.1`; truy cập từ ngoài qua SSH tunnel.
+- Port DB/UI chỉ bind `127.0.0.1`; truy cập từ ngoài qua SSH tunnel.
+- Chỉ **Caddy** mở `80`/`443` ra internet. App **không bao giờ** publish port ra `0.0.0.0`
+  (`ports: "3000:3000"`): Docker vượt qua ufw nên app sẽ lộ ra internet dù firewall đã chặn.
+  Cần thử từ chính VPS thì dùng `127.0.0.1:3000:3000`.
 - Mỗi project có user riêng, quyền giới hạn trong tài nguyên của mình — không dùng tài khoản admin trong app.
 - `make down` **không** mất dữ liệu. **Không** chạy `docker compose down -v` (xoá volume).

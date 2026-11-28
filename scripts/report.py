@@ -294,6 +294,95 @@ def collect_projects(r):
     r.section(f"Projects ({len(projects)})", ["Project"] + SERVICES, rows or [["(chưa có project)"] + [""] * len(SERVICES)])
 
 
+# ---------------------------------------------------------------- Caddy / domain
+RESERVED_NAMES = {"postgres", "redis", "rabbitmq", "minio", "caddy", "pgadmin", "redisinsight"}
+
+
+def infra_dns_names():
+    """[(tên_dns, container)] của mọi container trong network infra"""
+    code, out = run(["docker", "network", "inspect", "infra", "-f", "{{range $id, $c := .Containers}}{{$id}} {{end}}"])
+    ids = out.split() if code == 0 else []
+    if not ids:
+        return []
+    code, out = run(["docker", "inspect", "-f", "{{json .Name}} {{json .NetworkSettings.Networks.infra.DNSNames}}"] + ids)
+    pairs = set()
+    for line in out.splitlines():
+        name_json, _, dns_json = line.partition(" ")
+        cname = json.loads(name_json).lstrip("/")
+        for d in json.loads(dns_json) or []:
+            if not (len(d) == 12 and all(ch in "0123456789abcdef" for ch in d)):
+                pairs.add((d, cname))
+    return sorted(pairs)
+
+
+def cert_days_left(domain):
+    """Số ngày còn lại của chứng chỉ Caddy đang phục vụ cho domain (kết nối thẳng 127.0.0.1:443)."""
+    ctx = ssl.create_default_context()
+    with socket.create_connection(("127.0.0.1", 443), timeout=10) as sock:
+        with ctx.wrap_socket(sock, server_hostname=domain) as tls:
+            not_after = ssl.cert_time_to_seconds(tls.getpeercert()["notAfter"])
+    return (not_after - time.time()) / 86400
+
+
+def parse_sites():
+    """[(file, [domains], upstream)] từ config/caddy/sites/*.caddy"""
+    sites = []
+    for f in sorted((INFRA / "config" / "caddy" / "sites").glob("*.caddy")):
+        domains, upstream = [], ""
+        for line in f.read_text().splitlines():
+            t = line.strip()
+            if not domains and t.endswith("{") and not t.startswith("#"):
+                domains = [d.strip() for d in t[:-1].split(",") if d.strip()]
+            elif t.startswith("reverse_proxy ") and not upstream:
+                upstream = t.split()[1]
+        sites.append((f.name, domains, upstream))
+    return sites
+
+
+def collect_sites(r):
+    names = infra_dns_names()
+    owners = {}
+    for d, c in names:
+        owners.setdefault(d, []).append(c)
+    # tên trùng: 1 tên -> nhiều container, hoặc container lạ chiếm tên service của infra
+    for d, cs in sorted(owners.items()):
+        if len(cs) > 1:
+            r.warn(f"Tên '{d}' trong network infra trỏ tới {len(cs)} container: {', '.join(cs)}")
+        elif d in RESERVED_NAMES and cs[0] != f"infra-{d}":
+            r.warn(f"Container {cs[0]} dùng tên '{d}' — trùng service của infra")
+
+    sites = parse_sites()
+    if not sites:
+        return
+    warn_days = int(r.env.get("REPORT_CERT_WARN_DAYS", 14))
+    rows = []
+    for fname, domains, upstream in sites:
+        host = upstream.rsplit(":", 1)[0]
+        if host == "host.docker.internal":
+            up = "host"
+        else:
+            n = len(owners.get(host, []))
+            up = {0: "✘ không chạy", 1: "✔"}.get(n, f"⚠ trùng {n}")
+            if n == 0:
+                r.error(f"Site {domains[0] if domains else fname}: upstream {upstream} không chạy (502)")
+        certs = []
+        for d in domains:
+            if d.startswith("http://"):
+                certs.append("http")
+                continue
+            dom = d.removeprefix("https://").split(":")[0]
+            try:
+                days = cert_days_left(dom)
+                certs.append(f"{days:.0f} ngày")
+                if days < warn_days:
+                    (r.error if days < 3 else r.warn)(f"Chứng chỉ {dom} còn {days:.0f} ngày")
+            except Exception as ex:
+                certs.append("lỗi")
+                r.error(f"Chứng chỉ HTTPS của {dom} lỗi: {ex}")
+        rows.append([", ".join(domains), upstream, up, ", ".join(certs)])
+    r.section(f"Domain (Caddy) — {len(sites)}", ["Domain", "Upstream", "App", "Chứng chỉ"], rows)
+
+
 # ---------------------------------------------------------------- render
 COLORS = {"ok": "#1a7f37", "warn": "#9a6700", "error": "#cf222e"}
 LABELS = {"ok": "✅ Bình thường", "warn": "⚠️ Có cảnh báo", "error": "❌ Có lỗi"}
@@ -397,7 +486,7 @@ def main():
     host = env.get("BACKUP_HOST_LABEL", socket.gethostname().split(".")[0])
     r = Report(env)
     used = {s for svcs in project_services().values() for s in svcs}
-    collectors = [collect_host, collect_containers, collect_projects, collect_backup, collect_drive]
+    collectors = [collect_host, collect_containers, collect_projects, collect_sites, collect_backup, collect_drive]
     # chỉ báo cáo chi tiết service đang có project dùng
     collectors += [fn for svc, fn in (("postgres", collect_postgres), ("redis", collect_redis),
                                       ("rabbitmq", collect_rabbitmq), ("minio", collect_minio)) if svc in used]
