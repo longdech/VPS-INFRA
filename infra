@@ -90,7 +90,7 @@ case "$cmd" in
     echo "Chạy trên máy local của bạn (giữ cửa sổ mở):"
     echo
     echo "  ssh -N \\"
-    for p in 5432 6379 5672 15672 9000 9001; do echo "    -L $p:127.0.0.1:$p \\"; done
+    for p in 5432 6379 6380 5672 15672 9000 9001; do echo "    -L $p:127.0.0.1:$p \\"; done
     echo "    $USER@$ip"
     echo
     echo "Sau đó kết nối vào localhost:<port> như database chạy ở máy mình." ;;
@@ -103,7 +103,8 @@ case "$cmd" in
 
 Kết nối admin cho app local (DBeaver, TablePlus, Redis Insight desktop...):
   Postgres      localhost:5432   $POSTGRES_USER / $POSTGRES_PASSWORD
-  Redis         localhost:6379   default / $REDIS_PASSWORD
+  Redis         localhost:6379   default / $REDIS_PASSWORD   (hàng đợi)
+  Redis cache   localhost:6380   default / $REDIS_PASSWORD   (cache/session)
   (app của project thì dùng user riêng trong projects/<tên>.env, không dùng admin)
 EOF
     ;;

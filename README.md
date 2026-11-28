@@ -14,10 +14,11 @@ mail báo cáo tình trạng lúc 8h và 16h mỗi ngày, cảnh báo ngay khi c
 │                         ┌───▼───┐                              │
 │                         │ caddy │  (HTTPS tự động)             │
 │                         └───┬───┘                              │
-│  shop-app (container) ──┐   │               ┌─ postgres :5432  │
-│  api-app  (container) ──┼───┴ network infra ┼─ redis    :6379  │
-│  blog-app (container) ──┘                   ├─ rabbitmq :5672  │
-│                                             └─ minio    :9000  │
+│  shop-app (container) ──┐   │             ┌─ postgres    :5432 │
+│  api-app  (container) ──┼───┴ network     ├─ redis       :6379 │
+│  blog-app (container) ──┘     infra       ├─ redis-cache :6380 │
+│                                           ├─ rabbitmq    :5672 │
+│                                           └─ minio       :9000 │
 │                                                                │
 │  cron 02:00  backup ──────────────► Google Drive (5 bản)       │
 │  cron 08:00, 16:00  mail báo cáo ─► Gmail                      │
@@ -69,7 +70,8 @@ make cron               # backup 2h, mail báo cáo 8h + 16h
 | Service | Image | Port | Giao diện quản trị |
 |---------|-------|------|--------------------|
 | PostgreSQL 17 | `postgres:17-alpine` | 5432 | app local (DBeaver, TablePlus…) |
-| Redis 8 | `redis:8-alpine` | 6379 | app local (Redis Insight desktop…) |
+| Redis 8 (hàng đợi) | `redis:8-alpine` | 6379 | app local (Redis Insight desktop…) |
+| Redis 8 (cache) | `redis:8-alpine` | 6380 | app local |
 | RabbitMQ 4 | `rabbitmq:4-management-alpine` | 5672 | có sẵn — 15672 |
 | MinIO | `pgsty/minio` ¹ | 9000 | có sẵn — 9001 |
 | Caddy 2 | `caddy:2.11.9-alpine` | 80, 443 (public) | — |
@@ -150,8 +152,9 @@ DB_PORT=5432
 # <<< postgres
 
 # >>> redis
-REDIS_URL=redis://shop:***@redis:6379/0
+REDIS_URL=redis://shop:***@redis:6379/0               # hàng đợi
 REDIS_PREFIX=shop:
+REDIS_CACHE_URL=redis://shop:***@redis-cache:6379/0   # cache, session
 ...
 # <<< redis
 ```
@@ -161,13 +164,32 @@ Mỗi service tạo tài nguyên **riêng và cách ly**:
 | Service | Tài nguyên | Cách ly |
 |---------|-----------|---------|
 | postgres | database `shop`, user `shop` | không kết nối được database khác |
-| redis | ACL user `shop` | chỉ đọc/ghi key `shop:*`, không có lệnh admin (`FLUSHALL`, `CONFIG`…) |
+| redis | ACL user `shop` trên `redis` và `redis-cache` | chỉ đọc/ghi key `shop:*`, không có lệnh admin (`FLUSHALL`, `CONFIG`…) |
 | rabbitmq | vhost `shop`, user `shop` | chỉ thấy vhost của mình |
 | minio | bucket `shop` (dấu `_` thành `-`), access key `shop` | chỉ truy cập bucket của mình |
 
 > **Redis key prefix:** app phải đặt prefix `shop:` — Laravel `REDIS_PREFIX`, BullMQ `prefix`,
 > ioredis `keyPrefix`, Spring `spring.cache.redis.key-prefix`… App không đặt được prefix:
 > `make new shop redis_full=1` (cấp quyền toàn bộ key).
+
+### Redis: hàng đợi và cache tách riêng
+
+Redis không giới hạn bộ nhớ được theo từng user, nên một app dùng quá nhiều có thể làm đầy Redis của mọi app.
+Vì vậy có **2 instance dùng chung**, cùng user và mật khẩu, khác cách xử lý khi đầy:
+
+| | `REDIS_URL` → `redis` | `REDIS_CACHE_URL` → `redis-cache` |
+|---|---|---|
+| Dùng cho | Hàng đợi (BullMQ, Sidekiq, Laravel queue…), lock, dữ liệu cần giữ | Cache, session |
+| Khi đầy | **Từ chối ghi** (`OOM`), không mất dữ liệu | **Tự xoá key ít dùng nhất**, không bao giờ lỗi ghi |
+| Giới hạn | `REDIS_MAXMEMORY` (2gb) | `REDIS_CACHE_MAXMEMORY` (2gb) |
+| Ghi xuống đĩa | AOF + snapshot | Snapshot (restart vẫn giữ session) |
+
+Cấu hình app: cache và session trỏ vào `REDIS_CACHE_URL`, hàng đợi trỏ vào `REDIS_URL`. Ví dụ Laravel:
+`CACHE_STORE`/`SESSION_DRIVER=redis` với connection `cache` dùng `REDIS_CACHE_*`, `QUEUE_CONNECTION=redis`
+dùng connection `default`. App chỉ dùng `REDIS_URL` vẫn chạy, nhưng cache của nó có thể làm đầy instance hàng đợi.
+
+Mail báo cáo có bảng **dung lượng Redis theo từng project** (ước lượng theo prefix key) và cảnh báo khi instance
+hàng đợi dùng quá `REPORT_REDIS_WARN` (70%), báo lỗi khi quá 90%. Như vậy biết trước app nào đang làm đầy.
 
 ### Bật / tắt service sau này
 
@@ -216,7 +238,7 @@ Mọi repo nằm chung network `infra`, nên **tên trùng sẽ làm kết nối
 vào đó thay vì Redis của infra.
 
 - Mỗi container đặt `container_name` riêng có tiền tố project: `shop-app`, `shop-worker`, `blog-app`.
-- **Cấm** dùng các tên: `postgres`, `redis`, `rabbitmq`, `minio`, `caddy`.
+- **Cấm** dùng các tên: `postgres`, `redis`, `redis-cache`, `rabbitmq`, `minio`, `caddy`.
   Repo cần Redis riêng thì đặt tên khác và không gắn nó vào network `infra`.
 - Kiểm tra bằng `make names`. `make site` từ chối upstream bị trùng tên; mail báo cáo hằng ngày cũng cảnh báo.
 
@@ -297,14 +319,14 @@ Mọi port chỉ mở trên `127.0.0.1` của server — từ ngoài internet kh
 Từ máy local dùng SSH tunnel (`make tunnel` in đủ lệnh):
 
 ```bash
-ssh -N -L 5432:127.0.0.1:5432 -L 6379:127.0.0.1:6379 -L 5672:127.0.0.1:5672 \
+ssh -N -L 5432:127.0.0.1:5432 -L 6379:127.0.0.1:6379 -L 6380:127.0.0.1:6380 -L 5672:127.0.0.1:5672 \
        -L 15672:127.0.0.1:15672 -L 9000:127.0.0.1:9000 -L 9001:127.0.0.1:9001 devops@<server-ip>
 ```
 
 Giữ cửa sổ đó mở, rồi trên máy local:
 
 - **Postgres** (DBeaver / TablePlus / DataGrip): `localhost:5432`
-- **Redis** (Redis Insight desktop / Another Redis Desktop Manager): `localhost:6379`
+- **Redis** (Redis Insight desktop / Another Redis Desktop Manager): `localhost:6379` (hàng đợi), `localhost:6380` (cache)
 - Credentials: của project trong `projects/<tên>.env` (đổi host thành `localhost`); tài khoản admin: `make ui`
 - **Giao diện web** có sẵn trong service:
 
@@ -490,7 +512,9 @@ Sinh bằng `make init` từ `.env.example`. File có quyền `600` và nằm tr
 | `PUBLIC_IP` | `0.0.0.0` | IP mà Caddy lắng nghe 80/443 |
 | `ACME_EMAIL` | — | Email nhận thông báo Let's Encrypt (để trống được) |
 | `POSTGRES_USER` / `_PASSWORD` | `admin` / random | Tài khoản admin Postgres |
-| `REDIS_PASSWORD` | random | Mật khẩu user `default` (admin) của Redis |
+| `REDIS_PASSWORD` | random | Mật khẩu user `default` (admin) của cả 2 Redis |
+| `REDIS_MAXMEMORY` | `2gb` | Giới hạn Redis hàng đợi (đầy → từ chối ghi) |
+| `REDIS_CACHE_MAXMEMORY` | `2gb` | Giới hạn Redis cache (đầy → tự xoá key cũ) |
 | `RABBITMQ_USER` / `_PASSWORD` | `admin` / random | Admin RabbitMQ |
 | `MINIO_ROOT_USER` / `_PASSWORD` | `admin` / random | Root MinIO |
 | `BACKUP_RCLONE_REMOTE` | `gdrive:infra_backups` | Thư mục gốc trên Drive |
@@ -507,6 +531,7 @@ Sinh bằng `make init` từ `.env.example`. File có quyền `600` và nằm tr
 | `REPORT_TO` | — | Người nhận, cách nhau dấu phẩy |
 | `REPORT_DISK_WARN` / `REPORT_MEM_WARN` | `80` / `90` | Ngưỡng cảnh báo % đĩa / RAM |
 | `REPORT_QUEUE_WARN` | `1000` | Ngưỡng message tồn trong queue |
+| `REPORT_REDIS_WARN` | `70` | % bộ nhớ Redis hàng đợi → cảnh báo (≥ 90% → lỗi) |
 | `REPORT_BACKUP_MAX_AGE_HOURS` | `26` | Backup cũ hơn mức này → cảnh báo |
 | `REPORT_CERT_WARN_DAYS` | `14` | Chứng chỉ HTTPS còn ít hơn N ngày → cảnh báo |
 
@@ -525,8 +550,9 @@ infra/
 ├── .env.example              # mẫu cấu hình (.env thật không commit)
 ├── config/
 │   ├── postgres/init.sql     # chặn user thường vào DB hệ thống
-│   ├── redis/redis.conf      # persistence, maxmemory, ACL file
-│   ├── redis/start.sh        # đồng bộ mật khẩu admin vào ACL khi khởi động
+│   ├── redis/redis.conf      # instance hàng đợi: noeviction, AOF
+│   ├── redis/cache.conf      # instance cache: allkeys-lru
+│   ├── redis/start.sh        # đồng bộ mật khẩu admin vào ACL + maxmemory từ .env (dùng cho cả 2)
 │   ├── recovery.pub          # khoá công khai mã hoá backup cấu hình (make recovery-setup)
 │   ├── caddy/Caddyfile       # cấu hình chung (nén, log, 404 mặc định) — không thêm site vào đây
 │   ├── caddy/start.sh        # sinh dòng email ACME rồi chạy Caddy
@@ -549,7 +575,7 @@ infra/
 └── logs/                     # backup.log, backup-last.json, cron.log (không commit)
 ```
 
-Dữ liệu nằm trong Docker volume `infra_postgres_data`, `infra_redis_data`, `infra_rabbitmq_data`,
+Dữ liệu nằm trong Docker volume `infra_postgres_data`, `infra_redis_data`, `infra_redis_cache_data`, `infra_rabbitmq_data`,
 `infra_minio_data`, `infra_caddy_data` (chứng chỉ HTTPS).
 
 ---
@@ -560,6 +586,7 @@ Dữ liệu nằm trong Docker volume `infra_postgres_data`, `infra_redis_data`,
 |-------------|-----------|
 | App báo không resolve được `postgres` | Container app chưa gắn network `infra` — kiểm tra `networks:` trong compose của app |
 | `File .env có dòng sai cú pháp` | Giá trị có dấu cách phải đặt trong ngoặc kép |
+| App lỗi `OOM command not allowed` | Redis hàng đợi đầy. Xem bảng "Redis theo project" trong `make report-preview` để biết app nào. Chuyển cache của app đó sang `REDIS_CACHE_URL`, dọn key thừa, hoặc tăng `REDIS_MAXMEMORY` rồi `make up` |
 | Redis `NOPERM No permissions to access a key` | App chưa đặt key prefix `<tên>:` — đặt prefix, hoặc tạo lại với `redis_full=1` |
 | Mail báo `Không kết nối được Google Drive` / log `invalid_grant` | Token Drive bị thu hồi → `rclone config reconnect gdrive:` (qua SSH tunnel port 53682) |
 | `Gửi mail thất bại: sai REPORT_SMTP_USER / PASSWORD` | Phải dùng App Password, không phải mật khẩu Gmail |

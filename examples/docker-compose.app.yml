@@ -6,7 +6,7 @@
 #
 # QUY ƯỚC TÊN (mọi repo dùng chung network "infra"):
 #   - Mỗi container đặt container_name riêng, có tiền tố tên project: shop-app, shop-worker...
-#   - KHÔNG đặt tên service/container trùng: postgres, redis, rabbitmq, minio, caddy
+#   - KHÔNG đặt tên service/container trùng: postgres, redis, redis-cache, rabbitmq, minio, caddy
 #     (nếu repo cần redis riêng thì đặt tên khác và KHÔNG gắn nó vào network infra)
 #   - Kiểm tra: make names
 #
@@ -19,7 +19,7 @@ services:
     build: .
     container_name: shop-app        # tên Caddy dùng để gọi tới: make site <domain> shop-app:3000
     restart: unless-stopped
-    env_file: .env                  # DATABASE_URL, REDIS_URL, AMQP_URL, S3_*...
+    env_file: .env                  # DATABASE_URL, REDIS_URL (hàng đợi), REDIS_CACHE_URL (cache/session), AMQP_URL, S3_*...
     networks: [infra]
     # App nằm sau Caddy: tin header X-Forwarded-For/Proto để lấy IP thật của client và biết là HTTPS
     #   Express: app.set('trust proxy', true) · Django: SECURE_PROXY_SSL_HEADER · Laravel: TrustProxies

@@ -13,6 +13,7 @@ Exit code: 0 = OK, 1 = có cảnh báo/lỗi trong hạ tầng, 2 = không gửi
 import argparse
 import html
 import json
+import re
 import os
 import shutil
 import smtplib
@@ -163,25 +164,86 @@ def collect_postgres(r):
     r.section(f"Postgres — kết nối: {total}", ["Database", "Dung lượng", "Kết nối"], rows)
 
 
-def collect_redis(r):
-    code, out = dexec("redis", "redis-cli", "--no-auth-warning", "INFO")
+REDIS_SAMPLE = 300   # số key lấy mẫu để ước lượng dung lượng mỗi project
+
+
+def redis_info(service):
+    code, out = dexec(service, "redis-cli", "--no-auth-warning", "INFO")
     if code != 0:
-        r.error("Không truy vấn được Redis")
-        return
-    info = dict(l.split(":", 1) for l in out.replace("\r", "").splitlines() if ":" in l and not l.startswith("#"))
-    keys = sum(int(v.split(",")[0].split("=")[1]) for k, v in info.items() if k.startswith("db"))
-    used, maxm = int(info.get("used_memory", 0)), int(info.get("maxmemory", 0))
-    if maxm and used * 100 / maxm >= 85:
-        r.warn(f"Redis đã dùng {used * 100 / maxm:.0f}% maxmemory")
-    if info.get("rdb_last_bgsave_status") != "ok" or info.get("aof_last_write_status", "ok") != "ok":
-        r.error("Redis ghi dữ liệu xuống đĩa bị lỗi (RDB/AOF)")
-    _, users = dexec("redis", "redis-cli", "--no-auth-warning", "ACL", "USERS")
-    r.section("Redis", ["Chỉ số", "Giá trị"], [
-        ["Bộ nhớ", f"{info.get('used_memory_human', '?')} / {human(maxm) if maxm else 'không giới hạn'}"],
-        ["Số key", str(keys)],
-        ["Client đang kết nối", info.get("connected_clients", "?")],
-        ["User (project)", str(max(len(users.split()) - 1, 0))],
-    ])
+        return None
+    return dict(l.split(":", 1) for l in out.replace("\r", "").splitlines() if ":" in l and not l.startswith("#"))
+
+
+def redis_prefix_usage(service, prefix):
+    """(số key, dung lượng ước lượng) của các key bắt đầu bằng prefix — đếm bằng SCAN, lấy mẫu MEMORY USAGE"""
+    pattern = "".join("\\" + ch if ch in "\\*?[]" else ch for ch in prefix) + "*"   # escape glob của SCAN
+    code, out = dexec(service, "sh", "-c", 'redis-cli --no-auth-warning --scan --count 1000 --pattern "$0" | wc -l', pattern, timeout=120)
+    count = int(out) if code == 0 and out.isdigit() else 0
+    if count == 0:
+        return 0, 0
+    code, keys = dexec(service, "sh", "-c", f'redis-cli --no-auth-warning --scan --count 1000 --pattern "$0" | head -n {REDIS_SAMPLE}', pattern)
+    sample = [k for k in keys.splitlines() if k]
+    if not sample:
+        return count, 0
+    cmds = "".join('MEMORY USAGE "' + k.replace("\\", "\\\\").replace('"', '\\"') + '"\n' for k in sample)
+    try:
+        r = subprocess.run(["docker", "compose", "exec", "-T", service, "redis-cli", "--no-auth-warning"],
+                           input=cmds, capture_output=True, text=True, timeout=60, cwd=INFRA)
+        sizes = [int(x) for x in r.stdout.split() if x.isdigit()]
+    except Exception:
+        sizes = []
+    return count, (sum(sizes) / len(sizes) * count) if sizes else 0
+
+
+def collect_redis(r):
+    warn = int(r.env.get("REPORT_REDIS_WARN", 70))
+    rows, inst = [], {}
+    for service, label in (("redis", "redis (hàng đợi)"), ("redis-cache", "redis-cache")):
+        info = redis_info(service)
+        if info is None:
+            r.error(f"Không truy vấn được {service}")
+            continue
+        inst[service] = info
+        used, maxm = int(info.get("used_memory", 0)), int(info.get("maxmemory", 0))
+        pct = used * 100 / maxm if maxm else 0
+        keys = sum(int(v.split(",")[0].split("=")[1]) for k, v in info.items() if re.fullmatch(r"db\d+", k))
+        if service == "redis":
+            # noeviction: đầy là MỌI app lỗi ghi -> cảnh báo sớm
+            if pct >= 90:
+                r.error(f"Redis (hàng đợi) đã dùng {pct:.0f}% — sắp đầy, mọi app sẽ lỗi ghi (OOM)")
+            elif pct >= warn:
+                r.warn(f"Redis (hàng đợi) đã dùng {pct:.0f}% (ngưỡng {warn}%) — xem bảng theo project bên dưới")
+            if info.get("rdb_last_bgsave_status") != "ok" or info.get("aof_last_write_status", "ok") != "ok":
+                r.error("Redis ghi dữ liệu xuống đĩa bị lỗi (RDB/AOF)")
+            extra = f"policy {info.get('maxmemory_policy', '?')}"
+        else:
+            extra = f"policy {info.get('maxmemory_policy', '?')}, đã tự xoá {info.get('evicted_keys', '0')} key"
+        rows.append([label, f"{info.get('used_memory_human', '?')} / {human(maxm) if maxm else '∞'} ({pct:.0f}%)",
+                     str(keys), info.get("connected_clients", "?"), extra])
+    if rows:
+        r.section("Redis", ["Instance", "Bộ nhớ", "Key", "Client", "Ghi chú"], rows)
+
+    # Dung lượng theo project (theo prefix) — để biết app nào làm đầy Redis
+    prow = []
+    for name in project_services():
+        envf = INFRA / "projects" / f"{name}.env"
+        if "redis" not in project_services()[name]:
+            continue
+        prefix = next((l.split("=", 1)[1] for l in envf.read_text().splitlines() if l.startswith("REDIS_PREFIX=")), "")
+        if not prefix:
+            prow.append([name, "toàn quyền key — không tách được", "", ""])
+            continue
+        cells = [name]
+        for service in ("redis", "redis-cache"):
+            if service not in inst:
+                cells.append("?")
+                continue
+            n, est = redis_prefix_usage(service, prefix)
+            used = int(inst[service].get("used_memory", 0)) or 1
+            cells.append(f"{n} key, ~{human(est)} ({est * 100 / used:.0f}%)" if n else "—")
+        prow.append(cells + [prefix])
+    if prow:
+        r.section("Redis theo project (ước lượng)", ["Project", "redis (hàng đợi)", "redis-cache", "Prefix"], prow)
 
 
 def collect_rabbitmq(r):
@@ -297,7 +359,7 @@ def collect_projects(r):
 
 
 # ---------------------------------------------------------------- Caddy / domain
-RESERVED_NAMES = {"postgres", "redis", "rabbitmq", "minio", "caddy"}
+RESERVED_NAMES = {"postgres", "redis", "redis-cache", "rabbitmq", "minio", "caddy"}
 
 
 def infra_dns_names():

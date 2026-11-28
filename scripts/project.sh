@@ -144,27 +144,38 @@ drop_postgres() {
 create_redis() {
   local name="$1" full="${2:-false}" pass keys chans; pass="$(gen_secret)"
   if [[ "$full" == true ]]; then keys="~*"; chans="&*"; else keys="~$name:*"; chans="&$name:*"; fi
-  redis_admin ACL SETUSER "$name" reset on ">$pass" "$keys" "$chans" +@all -@admin -@dangerous +info >/dev/null
-  redis_admin ACL SAVE >/dev/null
-  ok "redis: ACL user '$name' (keys $keys)" >&2
+  redis_both ACL SETUSER "$name" reset on ">$pass" "$keys" "$chans" +@all -@admin -@dangerous +info >/dev/null
+  redis_both ACL SAVE >/dev/null
+  ok "redis: ACL user '$name' trên redis + redis-cache (keys $keys)" >&2
   cat <<EOF
 $([[ "$full" == true ]] || echo "# BẮT BUỘC dùng key prefix \"$name:\"")
+# Hàng đợi + dữ liệu cần giữ (đầy thì từ chối ghi, không mất dữ liệu)
 REDIS_URL=redis://$name:$pass@redis:6379/0
 REDIS_HOST=redis
 REDIS_PORT=6379
 REDIS_USERNAME=$name
 REDIS_PASSWORD=$pass
 REDIS_PREFIX=$([[ "$full" == true ]] || echo "$name:")
+# Cache + session (đầy thì tự xoá key ít dùng nhất) — cùng user/mật khẩu
+REDIS_CACHE_URL=redis://$name:$pass@redis-cache:6379/0
+REDIS_CACHE_HOST=redis-cache
+REDIS_CACHE_PORT=6379
 EOF
 }
 
 drop_redis() {
-  local name="$1" n=0
-  if ! redis_admin ACL GETUSER "$name" 2>/dev/null | grep -q '~\*'; then   # chỉ xoá key khi user bị giới hạn prefix
-    while read -r k; do [[ -n "$k" ]] && redis_admin UNLINK "$k" >/dev/null && n=$((n + 1)); done < <(redis_admin --scan --pattern "$name:*")
-  fi
-  redis_admin ACL DELUSER "$name" >/dev/null; redis_admin ACL SAVE >/dev/null
-  ok "redis: đã xoá user (và $n key '$name:*')"
+  local name="$1" n=0 svc c
+  for svc in redis redis-cache; do
+    if ! dc exec -T "$svc" redis-cli --no-auth-warning ACL GETUSER "$name" 2>/dev/null | grep -q '~\*'; then   # chỉ xoá key khi user bị giới hạn prefix
+      # xoá hàng loạt ngay trong container (SCAN -> UNLINK từng lô 500 key)
+      c="$(dc exec -T "$svc" sh -c 'redis-cli --no-auth-warning --scan --count 1000 --pattern "$0" | tr "\n" "\0" \
+            | xargs -0 -r -n 500 redis-cli --no-auth-warning UNLINK | awk "{s+=\$1} END {print s+0}"' "$name:*" </dev/null)"
+      n=$((n + ${c:-0}))
+    fi
+    dc exec -T "$svc" redis-cli --no-auth-warning ACL DELUSER "$name" >/dev/null </dev/null
+    dc exec -T "$svc" redis-cli --no-auth-warning ACL SAVE >/dev/null </dev/null
+  done
+  ok "redis: đã xoá user trên redis + redis-cache (và $n key '$name:*')"
 }
 
 create_rabbitmq() {
@@ -268,9 +279,9 @@ reprov_redis() {
   pass="$(env_get "$name" REDIS_PASSWORD)"; [[ -n "$pass" ]] || { warn "redis: thiếu REDIS_PASSWORD"; return 1; }
   prefix="$(env_get "$name" REDIS_PREFIX)"
   if [[ -z "$prefix" ]]; then keys="~*"; chans="&*"; else keys="~$name:*"; chans="&$name:*"; fi
-  redis_admin ACL SETUSER "$name" reset on ">$pass" "$keys" "$chans" +@all -@admin -@dangerous +info >/dev/null
-  redis_admin ACL SAVE >/dev/null
-  ok "redis: user '$name' (keys $keys)"
+  redis_both ACL SETUSER "$name" reset on ">$pass" "$keys" "$chans" +@all -@admin -@dangerous +info >/dev/null
+  redis_both ACL SAVE >/dev/null
+  ok "redis: user '$name' trên redis + redis-cache (keys $keys)"
 }
 
 reprov_rabbitmq() {

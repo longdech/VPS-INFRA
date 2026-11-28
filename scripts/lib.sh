@@ -35,6 +35,8 @@ validate_name() {
 
 psql_admin() { dc exec -T postgres psql -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" -d postgres -tAq "$@"; }
 redis_admin() { dc exec -T redis redis-cli --no-auth-warning "$@"; }
+redis_cache_admin() { dc exec -T redis-cache redis-cli --no-auth-warning "$@"; }
+redis_both() { redis_admin "$@" && redis_cache_admin "$@"; }   # user project phải có trên cả 2 instance
 rmq() { dc exec -T rabbitmq rabbitmqctl -q "$@"; }
 mc_admin() {
   dc exec -T minio sh -c 'mc alias set local http://localhost:9000 "$MINIO_ROOT_USER" "$MINIO_ROOT_PASSWORD" >/dev/null && mc "$@"' mc "$@"

@@ -9,7 +9,7 @@ source "$(dirname "$0")/lib.sh"
 
 SITES_DIR="$INFRA_DIR/config/caddy/sites"
 CADDY=infra-caddy
-RESERVED="postgres redis rabbitmq minio caddy"
+RESERVED="postgres redis redis-cache rabbitmq minio caddy"
 
 caddy_running() { [[ "$(docker inspect -f '{{.State.Running}}' "$CADDY" 2>/dev/null)" == "true" ]]; }
 caddy_exec() { docker exec "$CADDY" caddy "$@" --config /etc/caddy/Caddyfile --adapter caddyfile; }

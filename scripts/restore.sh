@@ -74,7 +74,7 @@ envv() { grep -m1 "^$2=" "$PROJECTS_DIR/$1.env" | cut -d= -f2-; }
 # ---------------------------------------------------------------- 2. Khởi động
 log "2/5 Khởi động hạ tầng"
 dc up -d >/dev/null 2>&1 || die "docker compose up thất bại — chạy: make up để xem lỗi"
-for c in infra-postgres infra-redis infra-rabbitmq infra-minio; do
+for c in infra-postgres infra-redis infra-redis-cache infra-rabbitmq infra-minio; do
   for _ in $(seq 1 90); do
     [[ "$(docker inspect -f '{{.State.Health.Status}}' "$c" 2>/dev/null)" == healthy ]] && break; sleep 2
   done

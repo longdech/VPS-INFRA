@@ -17,9 +17,11 @@ echo
 echo "## Postgres — dung lượng database"
 psql_admin -F $'\t' -c "SELECT datname, pg_size_pretty(pg_database_size(datname)) FROM pg_database WHERE NOT datistemplate ORDER BY pg_database_size(datname) DESC" | column -t -s $'\t'
 echo
-echo "## Redis"
-redis_admin INFO memory | tr -d '\r' | grep -E '^used_memory_human' || true
-redis_admin INFO keyspace | tr -d '\r' | grep -E '^db' || echo "(trống)"
+for svc in redis redis-cache; do
+  echo "## $svc"
+  dc exec -T "$svc" redis-cli --no-auth-warning INFO memory | tr -d '\r' | grep -E '^(used_memory_human|maxmemory_human|maxmemory_policy)' || true
+  dc exec -T "$svc" redis-cli --no-auth-warning INFO keyspace | tr -d '\r' | grep -E '^db' || echo "(trống)"
+done
 echo
 echo "## RabbitMQ — queues"
 for vh in $(dc exec -T rabbitmq rabbitmqctl -q list_vhosts name | tr -d '\r' | tail -n +2); do

@@ -1,4 +1,4 @@
-# Hạ tầng dùng chung: Postgres, Redis, RabbitMQ, MinIO và Caddy (reverse proxy)
+# Hạ tầng dùng chung: Postgres, Redis (hàng đợi) + Redis cache, RabbitMQ, MinIO và Caddy (reverse proxy)
 # Các repo app gắn vào network "infra" và kết nối bằng tên service.
 # Port chỉ bind vào ${BIND_IP} (mặc định 127.0.0.1) -> truy cập từ máy local qua SSH tunnel.
 # Riêng Caddy publish 80/443 ra internet; app KHÔNG tự publish port — đi qua Caddy (make site ...).
@@ -18,6 +18,7 @@ networks:
 volumes:
   postgres_data:
   redis_data:
+  redis_cache_data:
   rabbitmq_data:
   minio_data:
   caddy_data:      # chứng chỉ Let's Encrypt — KHÔNG xoá (mất là phải xin lại, dễ dính rate limit)
@@ -50,9 +51,12 @@ services:
     <<: *restart
     image: redis:8-alpine
     container_name: infra-redis
+    # Hàng đợi + dữ liệu cần giữ: noeviction (đầy thì từ chối ghi, không mất job)
     environment:
       REDIS_PASSWORD: ${REDIS_PASSWORD}
       REDISCLI_AUTH: ${REDIS_PASSWORD}
+      REDIS_CONF: redis.conf
+      REDIS_MAXMEMORY: ${REDIS_MAXMEMORY:-2gb}
       TZ: ${TZ}
     entrypoint: ["sh", "/usr/local/etc/redis/start.sh"]
     volumes:
@@ -60,6 +64,30 @@ services:
       - ./config/redis:/usr/local/etc/redis:ro
     ports:
       - "${BIND_IP}:6379:6379"
+    networks: [infra]
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  redis-cache:
+    <<: *restart
+    # Cache + session: allkeys-lru (đầy thì tự xoá key ít dùng nhất, không bao giờ lỗi ghi)
+    image: redis:8-alpine
+    container_name: infra-redis-cache
+    environment:
+      REDIS_PASSWORD: ${REDIS_PASSWORD}
+      REDISCLI_AUTH: ${REDIS_PASSWORD}
+      REDIS_CONF: cache.conf
+      REDIS_MAXMEMORY: ${REDIS_CACHE_MAXMEMORY:-2gb}
+      TZ: ${TZ}
+    entrypoint: ["sh", "/usr/local/etc/redis/start.sh"]
+    volumes:
+      - redis_cache_data:/data
+      - ./config/redis:/usr/local/etc/redis:ro
+    ports:
+      - "${BIND_IP}:6380:6379"
     networks: [infra]
     healthcheck:
       test: ["CMD", "redis-cli", "ping"]

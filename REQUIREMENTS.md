@@ -10,7 +10,7 @@ Checklist để dựng repo `infra` trên một VPS mới (hoặc dựng lại k
 | | Tối thiểu | Khuyến nghị | Ghi chú |
 |---|---|---|---|
 | CPU | 2 vCPU | 4 vCPU+ | |
-| RAM | 4 GB | 8 GB+ | Riêng infra lúc rảnh dùng khoảng **0,3–0,5 GB**; phần còn lại cho các app |
+| RAM | 4 GB | 8 GB+ | Riêng infra lúc rảnh dùng khoảng **0,3–0,5 GB**. Hai Redis có thể dùng tới `REDIS_MAXMEMORY` + `REDIS_CACHE_MAXMEMORY` (mặc định 2 + 2 GB) khi đầy; tính phần này khi chọn RAM |
 | Ổ đĩa | 40 GB SSD | 100 GB+ SSD | Image Docker khoảng 4 GB + dữ liệu database + chỗ trống cho file backup tạm |
 | Mạng | IP public, mở chiều vào **cổng 22 (SSH)**, **80, 443 (TCP) và 443 (UDP)** | | 80/443 cho Caddy (website + xin chứng chỉ Let's Encrypt). Mở ở firewall của nhà cung cấp VPS nếu có |
 
