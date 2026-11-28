@@ -1,0 +1,25 @@
+# Ví dụ docker-compose.yml đặt trong repo app.
+# 1) Trên server: cd infra && ./infra new shop
+# 2) Copy credentials:  cp ~/workspace/infra/projects/shop.env ~/workspace/shop/.env
+# 3) Trong repo app:    docker compose up -d --build
+
+services:
+  app:
+    build: .
+    restart: unless-stopped
+    env_file: .env            # chứa DATABASE_URL, REDIS_URL, AMQP_URL, S3_*, SMTP_*
+    networks: [infra]
+    # Nếu app cần public ra ngoài (sau này nên đặt sau reverse proxy):
+    # ports:
+    #   - "3000:3000"
+
+  # worker dùng chung image, cùng .env
+  # worker:
+  #   build: .
+  #   command: ["npm", "run", "worker"]
+  #   env_file: .env
+  #   networks: [infra]
+
+networks:
+  infra:
+    external: true            # network do infra/ tạo ra

@@ -1,0 +1,146 @@
+# Hạ tầng dùng chung: Postgres, Redis, RabbitMQ, MinIO (+ pgAdmin, RedisInsight)
+# Các repo app gắn vào network "infra" và kết nối bằng tên service.
+# Port chỉ bind vào ${BIND_IP} (mặc định 127.0.0.1) -> truy cập từ máy local qua SSH tunnel.
+
+name: infra
+
+x-restart: &restart
+  restart: unless-stopped
+  logging:
+    driver: json-file
+    options: { max-size: "10m", max-file: "3" }
+
+networks:
+  infra:
+    name: infra
+
+volumes:
+  postgres_data:
+  redis_data:
+  rabbitmq_data:
+  minio_data:
+  pgadmin_data:
+  redisinsight_data:
+
+services:
+  postgres:
+    <<: *restart
+    image: postgres:17-alpine
+    container_name: infra-postgres
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+      POSTGRES_DB: postgres
+      TZ: ${TZ}
+    command: ["postgres", "-c", "max_connections=300", "-c", "shared_buffers=512MB"]
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+      - ./config/postgres/init.sql:/docker-entrypoint-initdb.d/00-init.sql:ro
+    ports:
+      - "${BIND_IP}:5432:5432"
+    networks: [infra]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER} -d postgres"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  redis:
+    <<: *restart
+    image: redis:8-alpine
+    container_name: infra-redis
+    environment:
+      REDIS_PASSWORD: ${REDIS_PASSWORD}
+      REDISCLI_AUTH: ${REDIS_PASSWORD}
+      TZ: ${TZ}
+    entrypoint: ["sh", "/usr/local/etc/redis/start.sh"]
+    volumes:
+      - redis_data:/data
+      - ./config/redis:/usr/local/etc/redis:ro
+    ports:
+      - "${BIND_IP}:6379:6379"
+    networks: [infra]
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  rabbitmq:
+    <<: *restart
+    image: rabbitmq:4-management-alpine
+    container_name: infra-rabbitmq
+    hostname: rabbitmq
+    environment:
+      RABBITMQ_DEFAULT_USER: ${RABBITMQ_USER}
+      RABBITMQ_DEFAULT_PASS: ${RABBITMQ_PASSWORD}
+      TZ: ${TZ}
+    volumes:
+      - rabbitmq_data:/var/lib/rabbitmq
+    ports:
+      - "${BIND_IP}:5672:5672"
+      - "${BIND_IP}:15672:15672"
+    networks: [infra]
+    healthcheck:
+      test: ["CMD", "rabbitmq-diagnostics", "-q", "ping"]
+      interval: 15s
+      timeout: 10s
+      retries: 5
+
+  minio:
+    <<: *restart
+    # Image chính thức minio/minio đã bị gỡ; dùng bản fork cộng đồng (còn console + mc)
+    image: pgsty/minio:RELEASE.2026-08-04T00-00-00Z
+    container_name: infra-minio
+    command: ["server", "/data", "--console-address", ":9001"]
+    environment:
+      MINIO_ROOT_USER: ${MINIO_ROOT_USER}
+      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD}
+      TZ: ${TZ}
+    volumes:
+      - minio_data:/data
+    ports:
+      - "${BIND_IP}:9000:9000"
+      - "${BIND_IP}:9001:9001"
+    networks: [infra]
+    healthcheck:
+      test: ["CMD", "mc", "ready", "local"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+
+  pgadmin:
+    <<: *restart
+    image: dpage/pgadmin4:latest
+    container_name: infra-pgadmin
+    environment:
+      PGADMIN_DEFAULT_EMAIL: ${PGADMIN_EMAIL}
+      PGADMIN_DEFAULT_PASSWORD: ${PGADMIN_PASSWORD}
+      PGADMIN_CONFIG_SERVER_MODE: "True"
+      PGADMIN_SERVER_JSON_FILE: /pgadmin4/servers.json
+    volumes:
+      - pgadmin_data:/var/lib/pgadmin
+      - ./config/pgadmin/servers.json:/pgadmin4/servers.json:ro
+    ports:
+      - "${BIND_IP}:5050:80"
+    networks: [infra]
+    depends_on:
+      postgres: { condition: service_healthy }
+
+  redisinsight:
+    <<: *restart
+    image: redis/redisinsight:latest
+    container_name: infra-redisinsight
+    environment:
+      RI_REDIS_HOST: redis
+      RI_REDIS_PORT: "6379"
+      RI_REDIS_ALIAS: infra-redis
+      RI_REDIS_USERNAME: default
+      RI_REDIS_PASSWORD: ${REDIS_PASSWORD}
+    volumes:
+      - redisinsight_data:/data
+    ports:
+      - "${BIND_IP}:5540:5540"
+    networks: [infra]
+    depends_on:
+      redis: { condition: service_healthy }

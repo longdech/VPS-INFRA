@@ -1,0 +1,186 @@
+# Yêu cầu VPS & các bước dựng
+
+Checklist để dựng repo `infra` trên một VPS mới (hoặc dựng lại khi chuyển server).
+Đã kiểm tra trên: **Ubuntu 22.04.5 LTS** (vps2).
+
+---
+
+## 1. Phần cứng
+
+| | Tối thiểu | Khuyến nghị | Ghi chú |
+|---|---|---|---|
+| CPU | 2 vCPU | 4 vCPU+ | |
+| RAM | 4 GB | 8 GB+ | Riêng infra lúc rảnh dùng khoảng **0,8–1,2 GB**; phần còn lại cho các app |
+| Ổ đĩa | 40 GB SSD | 100 GB+ SSD | Image Docker khoảng 4 GB + dữ liệu database + chỗ trống cho file backup tạm |
+| Mạng | IP public, mở **cổng 22 (SSH)** chiều vào | | Không cần mở thêm cổng nào chiều vào |
+
+Cần cho phép kết nối **chiều ra** tới:
+
+| Đích | Cổng | Để làm gì |
+|---|---|---|
+| Docker Hub (`registry-1.docker.io`) | 443 | Tải image |
+| Google Drive API (`www.googleapis.com`) | 443 | Upload backup |
+| `smtp.gmail.com` | 587 | Gửi mail báo cáo |
+| `downloads.rclone.org` | 443 | Cài rclone (chỉ một lần) |
+
+---
+
+## 2. Phần mềm cần cài
+
+| Phần mềm | Phiên bản đã test | Dùng cho | Cài bằng |
+|---|---|---|---|
+| Docker Engine | 29.10 | Chạy toàn bộ service | `get.docker.com` (mục 3) |
+| Docker Compose plugin | v5.8 (cần **v2+**) | `docker compose` | Đi kèm Docker Engine |
+| make | 4.3 | Lệnh `make ...` | `apt` |
+| git | 2.34 | Clone repo infra và các repo app | `apt` |
+| python3 | 3.10 (cần **≥ 3.8**, chỉ dùng thư viện chuẩn) | Mail báo cáo (`report.py`) | Có sẵn trên Ubuntu |
+| openssl | 3.0 | Sinh mật khẩu ngẫu nhiên | Có sẵn |
+| curl, unzip | — | Cài rclone | `apt` |
+| util-linux (`flock`), gzip, tar, cron | — | Khoá chống chạy trùng, nén, lập lịch | Có sẵn trên Ubuntu |
+| rclone | 1.76 | Upload backup lên Google Drive | Cài vào `~/.local/bin` (mục 3), không cần sudo |
+
+Không cần cài PostgreSQL, Redis, RabbitMQ hay MinIO trên máy, vì tất cả đều chạy trong Docker.
+
+---
+
+## 3. Các bước cài (chạy một lần)
+
+### 3.1. Hệ thống (cần sudo)
+
+```bash
+# Gói cơ bản
+sudo apt update
+sudo apt install -y make git curl unzip python3 openssl cron
+
+# Docker Engine + Compose plugin
+curl -fsSL https://get.docker.com | sudo sh
+
+# Cho user hiện tại chạy docker không cần sudo (đăng xuất rồi SSH lại để có hiệu lực)
+sudo usermod -aG docker "$USER"
+
+# Múi giờ: cron và giờ trong báo cáo chạy theo múi giờ này
+sudo timedatectl set-timezone Asia/Ho_Chi_Minh
+
+# Bật cron và Docker khi khởi động máy
+sudo systemctl enable --now cron docker
+```
+
+Kiểm tra lại sau khi SSH vào lại:
+
+```bash
+docker run --rm hello-world && docker compose version && make --version | head -1
+```
+
+### 3.2. rclone (không cần sudo)
+
+```bash
+mkdir -p ~/.local/bin && cd /tmp
+curl -fsSLO https://downloads.rclone.org/rclone-current-linux-amd64.zip
+unzip -q rclone-current-linux-amd64.zip
+install -m 755 rclone-*-linux-amd64/rclone ~/.local/bin/rclone
+rm -rf rclone-*-linux-amd64*
+rclone version | head -1
+```
+
+Trên Ubuntu, `~/.local/bin` tự được thêm vào PATH khi đăng nhập. Nếu `rclone` báo không tìm thấy lệnh thì SSH vào lại.
+
+---
+
+## 4. Dựng hạ tầng
+
+```bash
+# 1. Lấy mã nguồn
+mkdir -p ~/workspace && cd ~/workspace
+git clone <url-repo-infra> infra && cd infra
+
+# 2. Sinh .env (mật khẩu ngẫu nhiên) rồi khởi động
+make init
+make up
+make ps                      # tất cả phải ở trạng thái "running" / "healthy"
+
+# 3. Lệnh `infra` dùng được ở bất kỳ thư mục nào
+ln -sfn "$PWD/infra" ~/.local/bin/infra
+```
+
+**Khi chuyển từ server cũ sang:** copy `.env` và `projects/*.env` từ server cũ sang **trước khi chạy `make up`**, thay cho bước `make init`. Sau đó khôi phục dữ liệu từ Drive theo [README → Khôi phục](README.md#khôi-phục): roles trước, database sau.
+
+---
+
+## 5. Kết nối Google Drive (backup)
+
+Làm theo [README → Cấu hình Google Drive](README.md#cấu-hình-google-drive-một-lần). Tóm tắt:
+
+1. Trên Google Cloud Console: bật Drive API, tạo OAuth client loại **Desktop app**. Nếu Audience là External thì nhớ **Publish app**.
+2. Từ máy local chạy `ssh -L 53682:127.0.0.1:53682 user@<vps>`, rồi trên VPS chạy `rclone config`: tạo remote tên **`gdrive`**, dùng client ID riêng, chọn auto config `y`, mở link trên trình duyệt máy local.
+3. Kiểm tra bằng `rclone lsd gdrive:`.
+4. Nếu đây là server thứ hai, đổi `BACKUP_HOST_LABEL` trong `.env` (ví dụ `vps3`) để backup không lẫn với server khác.
+
+---
+
+## 6. Cấu hình mail báo cáo
+
+1. Tài khoản Gmail dùng để gửi phải bật Xác minh 2 bước, rồi tạo **App Password** tại https://myaccount.google.com/apppasswords.
+2. Sửa `.env`:
+   ```bash
+   REPORT_SMTP_USER=email-gui@gmail.com
+   REPORT_SMTP_PASSWORD="xxxx xxxx xxxx xxxx"     # phải có ngoặc kép
+   REPORT_TO=nguoi-nhan@example.com
+   ```
+3. Thử bằng `make report`.
+
+---
+
+## 7. Lập lịch (cron)
+
+```bash
+crontab -e
+```
+
+Thêm 2 dòng sau, nhớ sửa đường dẫn nếu bạn đặt repo ở chỗ khác:
+
+```
+0 2 * * * /home/devops/workspace/infra/infra backup >> /home/devops/workspace/infra/logs/cron.log 2>&1
+0 7 * * * /home/devops/workspace/infra/infra report >> /home/devops/workspace/infra/logs/cron.log 2>&1
+```
+
+| Giờ | Việc |
+|---|---|
+| 02:00 | Backup các service đang dùng lên Google Drive, giữ 5 bản. Nếu lỗi thì gửi mail 🚨 ngay |
+| 07:00 | Gửi mail báo cáo tình trạng hạ tầng |
+
+Không cần thêm gì để các container tự chạy lại khi VPS khởi động lại, vì chúng đã có `restart: unless-stopped` và Docker được bật cùng hệ thống.
+
+---
+
+## 8. Kiểm tra sau khi dựng
+
+```bash
+make ps                                  # các container đều running / healthy
+make new smoke --services postgres,redis # tạo thử một project
+make backup                              # phải ra "Xong: N/N mục OK", và file xuất hiện trên Drive
+make report                              # phải nhận được mail "✅ OK"
+make drop smoke                          # xoá project thử
+crontab -l                               # có đủ 2 dòng backup và report
+```
+
+- [ ] Docker và Compose chạy được mà không cần sudo
+- [ ] `make ps`: các container đều healthy
+- [ ] `rclone lsd gdrive:` liệt kê được thư mục
+- [ ] `make backup` có file trên `gdrive:infra_backups/<host>/`
+- [ ] `make report` gửi được mail tới hộp thư
+- [ ] `crontab -l` có 2 dòng
+- [ ] Đã lưu bản sao `.env` vào password manager
+
+---
+
+## 9. Những thứ cần giữ / sao lưu ngoài server
+
+Mất các file dưới đây thì không khôi phục lại được bằng backup trên Drive:
+
+| File | Vì sao |
+|---|---|
+| `.env` | Mật khẩu admin của mọi service, cấu hình Gmail |
+| `projects/*.env` | Credentials của từng project mà các app đang dùng |
+| `~/.config/rclone/rclone.conf` | Token Google Drive. Mất thì chỉ cần chạy lại `rclone config`, nhưng **không được để lộ** |
+
+Dữ liệu (database, Redis, RabbitMQ, MinIO) đã được backup lên Drive mỗi ngày.

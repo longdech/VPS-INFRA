@@ -1,0 +1,81 @@
+#!/usr/bin/env bash
+# Công cụ quản lý hạ tầng dùng chung. Chạy: infra help  (hoặc make help)
+set -euo pipefail
+INFRA_DIR="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)"   # chạy được qua symlink
+cd "$INFRA_DIR"
+S="$INFRA_DIR/scripts"
+
+usage() {
+  cat <<'EOF'
+Usage: ./infra <lệnh> [tham số]
+
+  init                  Tạo .env với mật khẩu ngẫu nhiên (chỉ chạy lần đầu)
+  up                    Khởi động toàn bộ hạ tầng
+  down                  Dừng hạ tầng (dữ liệu vẫn giữ trong volume)
+  restart [service]     Khởi động lại
+  ps                    Trạng thái các container
+  logs [service]        Xem log (follow)
+  pull                  Kéo image mới rồi up lại
+
+  new <name>            Tạo project — hiện menu tick chọn service
+      [--services postgres,redis,rabbitmq,minio] [--redis-full]
+  enable <name> [svc..] Bật thêm service cho project (không truyền svc -> menu)
+  disable <name> <svc..> Tắt service (xoá dữ liệu service đó; postgres được dump trước)
+  drop <name>           Xoá project (dump DB trước khi xoá)
+  list                  Bảng project × service
+  info <name>           Service + credentials của project
+
+  backup                Backup các service đang dùng -> Google Drive
+  status                Tình trạng hạ tầng (text)
+  report [--print|--html FILE|--alert "..."]  Gửi mail báo cáo
+  tunnel                In lệnh SSH tunnel để kết nối từ máy local
+  ui                    Danh sách giao diện quản trị + tài khoản
+EOF
+}
+
+cmd="${1:-help}"; shift || true
+case "$cmd" in
+  init)
+    [[ -f .env ]] && { echo ".env đã tồn tại — không ghi đè."; exit 1; }
+    r() { openssl rand -hex "${1:-24}"; }
+    umask 077
+    sed -e "s/__POSTGRES_PASSWORD__/$(r)/" \
+        -e "s/__REDIS_PASSWORD__/$(r)/" \
+        -e "s/__RABBITMQ_PASSWORD__/$(r)/" \
+        -e "s/__MINIO_ROOT_PASSWORD__/$(r)/" \
+        -e "s/__PGADMIN_PASSWORD__/$(r 12)/" \
+        .env.example > .env
+    echo "Đã tạo .env (chmod 600). Tiếp theo: ./infra up" ;;
+  up)       docker compose up -d && docker compose ps ;;
+  down)     docker compose down ;;
+  restart)  docker compose restart "$@" ;;
+  ps)       docker compose ps ;;
+  logs)     docker compose logs -f --tail=100 "$@" ;;
+  pull)     docker compose pull && docker compose up -d ;;
+  new|enable|disable|drop|list|info|used) "$S/project.sh" "$cmd" "$@" ;;
+  env)      "$S/project.sh" info "$@" ;;
+  report)   python3 -I "$S/report.py" "$@" ;;
+  backup)   "$S/backup.sh" ;;
+  status)   "$S/status.sh" ;;
+  tunnel)
+    ip="$(hostname -I | awk '{print $1}')"
+    echo "Chạy trên máy local của bạn (giữ cửa sổ mở):"
+    echo
+    echo "  ssh -N \\"
+    for p in 5432 6379 5672 15672 9000 9001 5050 5540; do echo "    -L $p:127.0.0.1:$p \\"; done
+    echo "    $USER@$ip"
+    echo
+    echo "Sau đó kết nối vào localhost:<port> như database chạy ở máy mình." ;;
+  ui)
+    set -a; source .env; set +a
+    cat <<EOF
+(Qua SSH tunnel, mở trên trình duyệt máy local)
+  pgAdmin       http://localhost:5050   $PGADMIN_EMAIL / $PGADMIN_PASSWORD   (mật khẩu server postgres: $POSTGRES_PASSWORD)
+  RedisInsight  http://localhost:5540   (đã cấu hình sẵn kết nối)
+  RabbitMQ      http://localhost:15672  $RABBITMQ_USER / $RABBITMQ_PASSWORD
+  MinIO         http://localhost:9001   $MINIO_ROOT_USER / $MINIO_ROOT_PASSWORD
+EOF
+    ;;
+  help|-h|--help) usage ;;
+  *) echo "Lệnh không hợp lệ: $cmd"; echo; usage; exit 1 ;;
+esac
