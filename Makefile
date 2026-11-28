@@ -17,7 +17,7 @@ NAME := $(firstword $(ARGS))
 
 need-name = @test -n "$(NAME)" || { echo "Thiếu tên project: make $@ <tên>"; exit 1; }
 
-.PHONY: help init up down restart ps logs pull new enable disable drop list info backup status report report-preview tunnel ui site unsite sites reload names
+.PHONY: help init up down restart ps logs pull new enable disable drop list info backup status report report-preview tunnel ui site unsite sites reload names reprovision minio-restore recovery-setup recovery-verify restore-all cron
 
 help: ## Danh sách lệnh
 	@echo "Dùng: make <lệnh> [tham số]"; echo
@@ -57,6 +57,22 @@ list: ## Bảng project × service
 info: ## Service + credentials: make info <tên>
 	$(need-name)
 	@$(INFRA) info $(NAME)
+
+reprovision: ## Dựng lại tài khoản các service từ projects/*.env: make reprovision [tên...]
+	@$(INFRA) reprovision $(ARGS)
+minio-restore: ## Khôi phục bucket từ Drive: make minio-restore <bucket> [đường-dẫn-drive]
+	$(need-name)
+	@$(INFRA) minio-restore $(ARGS)
+
+# ---------- Chuyển server / khôi phục
+recovery-setup: ## Đặt mật khẩu khôi phục cho backup cấu hình mã hoá (một lần) [force=1]
+	@$(INFRA) recovery-setup $(if $(force),--force)
+recovery-verify: ## Thử giải mã bản cấu hình mới nhất trên Drive
+	@$(INFRA) recovery-verify
+restore-all: ## Dựng lại toàn bộ từ Drive: make restore-all from=<host> [force=1]
+	@$(INFRA) restore-all $(if $(from),--from $(from)) $(if $(force),--force)
+cron: ## Cài lịch backup 2h + mail báo cáo 8h, 16h
+	@$(INFRA) cron
 
 # ---------- Domain (Caddy)
 site: ## Đưa app ra domain: make site <domain> <container>:<port>

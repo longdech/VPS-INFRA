@@ -57,12 +57,14 @@ make up                                        # khởi động hạ tầng
 ln -sfn "$PWD/infra" ~/.local/bin/infra        # (tuỳ chọn) gõ `infra ...` ở bất kỳ đâu
 ```
 
-Sau đó cấu hình [Google Drive](#cấu-hình-google-drive-một-lần), [Gmail](#cấu-hình-gmail-một-lần) và cron (`crontab -e`):
+Sau đó cấu hình [Google Drive](#cấu-hình-google-drive-một-lần), [Gmail](#cấu-hình-gmail-một-lần), rồi:
 
+```bash
+make recovery-setup     # đặt MẬT KHẨU KHÔI PHỤC cho backup cấu hình mã hoá (xem mục 6)
+make cron               # backup 2h, mail báo cáo 8h + 16h
 ```
-0 2 * * * /home/devops/workspace/infra/infra backup >> /home/devops/workspace/infra/logs/cron.log 2>&1
-0 8,16 * * * /home/devops/workspace/infra/infra report >> /home/devops/workspace/infra/logs/cron.log 2>&1
-```
+
+**Chuyển sang server mới / server cũ hỏng:** xem [Chuyển sang server mới](#chuyển-sang-server-mới).
 
 | Service | Image | Port | Giao diện quản trị |
 |---------|-------|------|--------------------|
@@ -94,6 +96,12 @@ Chạy trong thư mục repo bằng `make <lệnh>`, hoặc ở bất kỳ đâu
 | `make drop shop` | `infra drop shop` | Xoá project |
 | `make list` | `infra list` | Bảng project × service |
 | `make info shop` | `infra info shop` | Service + credentials của project |
+| `make restore-all from=vps2` | `infra restore-all --from vps2` | Dựng lại toàn bộ từ Drive (server mới) |
+| `make recovery-setup` | `infra recovery-setup` | Đặt mật khẩu khôi phục cho backup cấu hình (một lần) |
+| `make recovery-verify` | `infra recovery-verify` | Thử giải mã bản cấu hình mới nhất (hỏi mật khẩu) |
+| `make cron` | `infra cron` | Cài lịch backup + mail báo cáo |
+| `make reprovision` | `infra reprovision` | Dựng lại tài khoản các service từ `projects/*.env`, giữ mật khẩu |
+| `make minio-restore shop` | `infra minio-restore shop` | Khôi phục bucket từ Drive |
 | `make site shop.example.com shop-app:3000` | `infra site …` | Đưa app ra domain (HTTPS tự động) |
 | `make unsite shop.example.com` | `infra unsite …` | Gỡ domain |
 | `make sites` | `infra sites` | Danh sách domain + app có đang chạy không |
@@ -312,28 +320,56 @@ Giữ cửa sổ đó mở, rồi trên máy local:
 
 ## 6. Backup
 
-Cron chạy **2h sáng** hằng ngày (`make backup` để chạy tay). Chỉ backup service **đang có project dùng**,
-mỗi mục là một file riêng:
-
-| Mục | File trên Drive | Kiểm tra toàn vẹn |
-|-----|-----------------|-------------------|
-| Postgres roles | `postgres/_globals/globals_backup_<ngày>.sql.gz` | gzip + dòng kết thúc dump |
-| Mỗi database | `postgres/<db>/<db>_backup_<ngày>.sql.gz` (SQL thuần) | gzip + dòng kết thúc dump |
-| Redis | `redis/redis_backup_<ngày>.tar.gz` (dump.rdb + users.acl) | gzip |
-| RabbitMQ | `rabbitmq/rabbitmq_backup_<ngày>.json.gz` (definitions) | gzip + JSON hợp lệ |
-| Mỗi bucket MinIO | `minio/<bucket>/<bucket>_backup_<ngày>.tar.gz` | gzip |
-
+Cron chạy **2h sáng** hằng ngày (`make backup` để chạy tay). Chỉ backup service **đang có project dùng**.
 Đích: `gdrive:infra_backups/<BACKUP_HOST_LABEL>/…`
 
-**Luồng mỗi file:** dump → kiểm tra toàn vẹn → upload → so kích thước Drive/local → **xoá trên VPS**
+| Service | Cách backup | Trên Drive |
+|---------|-------------|-----------|
+| Postgres roles | Dump, giữ 5 bản | `postgres/_globals/globals_backup_<ngày>.sql.gz` |
+| Mỗi database | Dump SQL thuần, giữ 5 bản | `postgres/<db>/<db>_backup_<ngày>.sql.gz` |
+| Mỗi bucket MinIO | **Đồng bộ tăng dần**: chỉ upload file mới/đã sửa | `minio/<bucket>/` (bản sao 1:1) + `minio/_history/<bucket>/<thời điểm>/` |
+| Redis, RabbitMQ | **Không backup dữ liệu** | — |
+| Cấu hình: `.env`, `projects/*.env` | **Mã hoá**, giữ 5 bản | `config/config_backup_<ngày>.tar` + `config/recovery.key.enc` |
+
+**Postgres:** dump → kiểm tra gzip và dòng kết thúc dump → upload → so kích thước Drive/local → **xoá trên VPS**
 → giữ **5 bản mới nhất** của mục đó trên Drive.
+
+**MinIO:** rclone đọc thẳng từ MinIO, đồng bộ sang Drive. Không cần chỗ trống trên VPS, lần đầu upload cả bucket,
+các đêm sau chỉ upload phần thay đổi. File bị xoá hoặc ghi đè trong bucket được chuyển vào `minio/_history/`
+và giữ `BACKUP_MINIO_HISTORY_DAYS` (30) ngày. Sau mỗi lần đồng bộ, script so danh sách file và kích thước
+giữa bucket và Drive.
+
+**Redis, RabbitMQ:** dữ liệu là cache, session, hàng đợi tạm, và đã được ghi xuống volume nên restart hay reboot
+không mất. Thứ cần giữ là **tài khoản** của từng project. Tài khoản dựng lại được từ `projects/*.env` bằng
+`make reprovision`, đúng mật khẩu cũ. Vì vậy `projects/*.env` là file **bắt buộc phải giữ**, và nó đã được
+backup mã hoá (bên dưới).
+
+**Cấu hình mã hoá:** `.env` (mật khẩu admin, Gmail) và `projects/*.env` (credentials của app) được backup mỗi đêm,
+mã hoá theo kiểu cặp khoá, để server **không phải giữ mật khẩu**:
+
+- `config/recovery.pub`: khoá công khai, nằm trên server và trong git, chỉ dùng để *mã hoá*.
+- `config/recovery.key.enc` trên Drive: khoá bí mật, được khoá bằng **mật khẩu khôi phục** của bạn (scrypt).
+- Muốn giải mã phải có cả file trên Drive **và** mật khẩu. Lộ Drive mà không có mật khẩu thì không đọc được.
+
+```bash
+make recovery-setup      # một lần: đặt mật khẩu (≥ 12 ký tự) → lưu ngay vào password manager
+make backup              # tạo bản cấu hình đầu tiên
+make recovery-verify     # thử giải mã bằng mật khẩu (nên làm định kỳ, ví dụ mỗi quý)
+```
+
+**Quên mật khẩu khôi phục:** khi server vẫn chạy, chạy `make recovery-setup force=1` để đặt mật khẩu mới.
+Các bản cũ trên Drive không mở được nữa, nhưng các bản từ đêm đó trở đi dùng mật khẩu mới.
+Chạy lệnh này trong phiên SSH bình thường, vì lệnh cần terminal để nhập mật khẩu.
 
 - Một mục lỗi không dừng các mục khác; có lỗi → **mail 🚨 gửi ngay**.
 - Upload lỗi → file giữ lại ở `backups/`, tự dọn sau 2 ngày. Chưa cấu hình rclone → chỉ lưu local 7 ngày.
-- **Bản dump trước khi xoá DB** (`make drop`, `make disable … postgres`): lưu ở `backups/dropped/<tên>_<ngày>.sql.gz`
-  và upload ngay lên `…/<host>/dropped/` trên Drive, **giữ vĩnh viễn** (không xoay vòng 5 bản). Upload lúc drop
-  bị lỗi thì backup đêm thử lại. Bản trên VPS bị xoá sau `BACKUP_DROPPED_LOCAL_DAYS` (30) ngày, và **chỉ khi đã có
-  trên Drive**.
+- **Bản chụp trước khi xoá** (`make drop`, `make disable`), giữ **vĩnh viễn** trên Drive ở `…/<host>/dropped/`:
+  - Postgres: dump ra `backups/dropped/<tên>_<ngày>.sql.gz` rồi upload ngay. Upload lỗi thì backup đêm thử lại.
+    Bản trên VPS bị xoá sau `BACKUP_DROPPED_LOCAL_DAYS` (30) ngày, **chỉ khi đã có trên Drive**.
+  - MinIO: đồng bộ lần cuối rồi **chuyển** bản sao và lịch sử sang `dropped/minio/<bucket>_<ngày>/` (chuyển trên Drive,
+    không upload lại). Chưa kết nối Drive thì nén ra `backups/dropped/<bucket>_minio_<ngày>.tar.gz`.
+    **Chụp lỗi thì không xoá bucket**.
+  - Redis, RabbitMQ: xoá luôn, không chụp.
 - `flock` chống hai lần backup chạy chồng nhau.
 - Log: `logs/backup.log` · kết quả lần gần nhất: `logs/backup-last.json`.
 
@@ -365,12 +401,51 @@ zcat /tmp/shop_backup_*.sql.gz | docker compose exec -T postgres psql -U admin -
 # Roles (khi dựng lại server mới, chạy trước khi khôi phục database)
 zcat globals_backup_*.sql.gz | docker compose exec -T postgres psql -U admin -d postgres
 
-# RabbitMQ definitions
-zcat rabbitmq_backup_*.json.gz | docker compose exec -T rabbitmq rabbitmqctl import_definitions /dev/stdin
+# Tài khoản Redis, RabbitMQ, MinIO (và user Postgres) của mọi project, đúng mật khẩu trong projects/*.env
+make reprovision                 # hoặc: make reprovision shop
 
-# Redis: dừng redis, giải nén dump.rdb + users.acl vào volume infra_redis_data, bật lại
-# MinIO: giải nén tar rồi `mc mirror <thư-mục> local/<bucket>`
+# MinIO: Drive → bucket (chỉ thêm/ghi đè, không xoá file đang có)
+make minio-restore shop
+# Lấy bản của bucket đã drop
+make minio-restore shop gdrive:infra_backups/vps2/dropped/minio/shop_20261128_153000/files
+# Lấy lại một file bị xoá/ghi đè: tìm trong minio/_history/<bucket>/<thời điểm>/
+rclone lsf -R gdrive:infra_backups/vps2/minio/_history/shop/
 ```
+
+### Chuyển sang server mới
+
+Server cũ hỏng, hoặc chuyển sang VPS khác. Cần có: tài khoản Google Drive và **mật khẩu khôi phục**.
+
+```bash
+# 1. Cài Docker, make, rclone (REQUIREMENTS mục 3)
+# 2. Lấy repo (SSH key cho GitHub: ~/.ssh/README.md)
+git clone git@github.com-longdech:longdech/VPS-INFRA.git ~/workspace/infra && cd ~/workspace/infra
+# 3. Đăng nhập Drive (như lần đầu, mục "Cấu hình Google Drive")
+rclone config
+# 4. Dựng lại toàn bộ — hỏi mật khẩu khôi phục
+make restore-all from=vps2
+# 5. Lịch backup + mail
+make cron
+```
+
+`make restore-all` tự làm theo thứ tự:
+1. Giải mã `.env` và `projects/*.env` từ bản mới nhất.
+2. `make up`, chờ các service healthy.
+3. Khôi phục roles Postgres, rồi `make reprovision`.
+4. Khôi phục bản mới nhất của từng database.
+5. Khôi phục từng bucket MinIO.
+6. In bảng kết quả từng mục.
+
+Mật khẩu và credentials **giữ nguyên như cũ**, nên các repo app chỉ cần clone về, copy `projects/<tên>.env`
+sang `.env` của app rồi `docker compose up -d`. Cuối cùng trỏ DNS các domain về IP mới; Caddy tự xin lại chứng chỉ.
+
+- **An toàn:** nếu server đã có database hoặc bucket có dữ liệu, lệnh **dừng lại** để không ghi đè server đang chạy
+  (muốn chạy chồng thì thêm `force=1`). Nếu máy đã có `.env`, lệnh dùng `.env` đó và bỏ qua bước giải mã.
+- Đã test thật bằng cách giả lập mất `.env`, `projects/`, database, bucket và tài khoản của một project.
+  Toàn bộ quay về đúng: `.env` khớp từng byte, 5000 dòng dữ liệu, file trong bucket, app đăng nhập bằng mật khẩu cũ.
+  Mất khoảng 1 phút với dữ liệu nhỏ.
+- Server cũ vẫn còn chạy: đổi `BACKUP_HOST_LABEL` trong `.env` của server mới (ví dụ `vps3`) để hai server
+  không backup chồng lên nhau.
 
 ---
 
@@ -424,7 +499,8 @@ Sinh bằng `make init` từ `.env.example`. File có quyền `600` và nằm tr
 | `BACKUP_LOCAL_KEEP_DAYS` | `7` | Ngày giữ file local khi chưa có rclone |
 | `BACKUP_FAILED_KEEP_DAYS` | `2` | Ngày giữ file upload lỗi |
 | `BACKUP_DROPPED_LOCAL_DAYS` | `30` | Số ngày giữ bản dump trước khi xoá DB trên VPS (sau khi đã lên Drive) |
-| `BACKUP_MINIO` | `auto` | `auto` = backup bucket của project dùng minio · `false` = bỏ qua |
+| `BACKUP_MINIO` | `auto` | `auto` = đồng bộ bucket của project dùng minio · `false` = bỏ qua |
+| `BACKUP_MINIO_HISTORY_DAYS` | `30` | Số ngày giữ file bị xoá/ghi đè trong bucket (`minio/_history/`) |
 | `REPORT_SMTP_HOST` / `_PORT` | `smtp.gmail.com` / `587` | SMTP gửi báo cáo |
 | `REPORT_SMTP_USER` / `_PASSWORD` | — | Gmail gửi + App Password |
 | `REPORT_FROM_NAME` | `"Infra Monitor"` | Tên người gửi |
@@ -451,6 +527,7 @@ infra/
 │   ├── postgres/init.sql     # chặn user thường vào DB hệ thống
 │   ├── redis/redis.conf      # persistence, maxmemory, ACL file
 │   ├── redis/start.sh        # đồng bộ mật khẩu admin vào ACL khi khởi động
+│   ├── recovery.pub          # khoá công khai mã hoá backup cấu hình (make recovery-setup)
 │   ├── caddy/Caddyfile       # cấu hình chung (nén, log, 404 mặc định) — không thêm site vào đây
 │   ├── caddy/start.sh        # sinh dòng email ACME rồi chạy Caddy
 │   └── caddy/sites/*.caddy   # mỗi domain một file (make site)
@@ -460,6 +537,9 @@ infra/
 │   ├── site.sh               # site / unsite / sites / reload / names
 │   ├── backup.sh             # backup → Google Drive
 │   ├── dropped.sh            # đưa bản dump trước khi xoá DB lên Drive
+│   ├── minio-sync.sh         # đồng bộ / chụp / khôi phục bucket MinIO ↔ Drive
+│   ├── recovery.sh           # backup cấu hình mã hoá (cặp khoá + mật khẩu khôi phục)
+│   ├── restore.sh            # make restore-all: dựng lại toàn bộ từ Drive
 │   ├── report.py             # mail báo cáo
 │   └── status.sh             # tình trạng dạng text
 ├── examples/
@@ -496,6 +576,8 @@ Dữ liệu nằm trong Docker volume `infra_postgres_data`, `infra_redis_data`,
 
 - **Bí mật không commit:** `.env`, `projects/*.env` (quyền `600`, đã có trong `.gitignore`).
   Nên lưu bản sao vào password manager.
+- **Mật khẩu khôi phục** chỉ nằm trong password manager của bạn, không có trên server hay Drive.
+  Không có nó thì bản cấu hình trên Drive không giải mã được.
 - `~/.config/rclone/rclone.conf` chứa token truy cập **toàn bộ Google Drive** của tài khoản — không copy đi nơi khác.
 - Port DB/UI chỉ bind `127.0.0.1`; truy cập từ ngoài qua SSH tunnel.
 - Chỉ **Caddy** mở `80`/`443` ra internet. App **không bao giờ** publish port ra `0.0.0.0`

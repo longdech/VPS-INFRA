@@ -209,12 +209,108 @@ S3_FORCE_PATH_STYLE=true
 EOF
 }
 
+# Chụp bucket trước khi xoá: có Drive -> sync lần cuối rồi chuyển sang dropped/minio/ trên Drive (không upload lại);
+# chưa có Drive -> nén ra backups/dropped/<bucket>_minio_<ngày>.tar.gz. Chụp lỗi -> KHÔNG xoá.
+snapshot_minio() {
+  local bucket="$1" rc=0 out
+  out="$("$INFRA_DIR/scripts/minio-sync.sh" archive "$bucket" 2>&1)" || rc=$?
+  if [[ $rc -eq 0 ]]; then ok "minio: $(tail -1 <<<"$out")"; return 0; fi
+  if [[ $rc -ne 3 ]]; then echo "$out" | tail -3 >&2; return 1; fi
+  # chưa kết nối Drive: nén local (image minio không có tar -> mirror ra thư mục rồi docker cp | gzip)
+  local tmpd="/tmp/mirror-$bucket" f
+  mkdir -p "$BACKUP_DIR/dropped"; f="$BACKUP_DIR/dropped/${bucket}_minio_$(date +%Y%m%d_%H%M%S).tar.gz"
+  ( umask 077; : > "$f" )
+  if dc exec -T minio sh -c "rm -rf $tmpd && mkdir -p $tmpd" \
+     && mc_admin mirror --quiet --overwrite "local/$bucket" "$tmpd" >/dev/null \
+     && docker cp "infra-minio:$tmpd/." - | gzip > "$f" && gzip -t "$f"; then
+    dc exec -T minio rm -rf "$tmpd"
+    ok "minio: chưa có Drive — đã nén bucket -> backups/dropped/$(basename "$f")"
+    return 0
+  fi
+  dc exec -T minio rm -rf "$tmpd"; rm -f "$f"; return 1
+}
+
 drop_minio() {
   local name="$1" bucket; bucket="$(bucket_of "$1")"
+  if mc_admin ls "local/$bucket" >/dev/null 2>&1; then
+    snapshot_minio "$bucket" || die "minio: không chụp được bucket '$bucket' — CHƯA xoá. Kiểm tra Drive rồi chạy lại lệnh."
+  fi
   mc_admin rb --force "local/$bucket" >/dev/null 2>&1 || true
   mc_admin admin user remove local "$name" >/dev/null 2>&1 || true
   mc_admin admin policy remove local "$name-rw" >/dev/null 2>&1 || true
   ok "minio: đã xoá bucket '$bucket' + access key"
+}
+
+# ======================================================= Reprovision
+# Dựng lại tài khoản (user, quyền, vhost, bucket) của project từ projects/<tên>.env, GIỮ NGUYÊN mật khẩu cũ.
+# Dùng khi dựng lại server hoặc lỡ mất volume: app không phải sửa .env. Chạy lại nhiều lần không sao.
+env_get() { grep -m1 "^$2=" "$(env_file "$1")" | cut -d= -f2-; }
+
+reprov_postgres() {
+  local name="$1" pass; pass="$(env_get "$name" DB_PASSWORD)"; [[ -n "$pass" ]] || { warn "postgres: thiếu DB_PASSWORD"; return 1; }
+  if [[ -n "$(psql_admin -c "SELECT 1 FROM pg_roles WHERE rolname='$name'")" ]]; then
+    psql_admin -c "ALTER ROLE \"$name\" LOGIN PASSWORD '$pass';" >/dev/null
+  else
+    psql_admin -c "CREATE ROLE \"$name\" LOGIN PASSWORD '$pass';" >/dev/null
+  fi
+  if [[ -z "$(psql_admin -c "SELECT 1 FROM pg_database WHERE datname='$name'")" ]]; then
+    psql_admin -c "CREATE DATABASE \"$name\" OWNER \"$name\";" -c "REVOKE ALL ON DATABASE \"$name\" FROM PUBLIC;" >/dev/null
+    dc exec -T postgres psql -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" -d "$name" -q \
+      -c "ALTER SCHEMA public OWNER TO \"$name\"; REVOKE ALL ON SCHEMA public FROM PUBLIC;" >/dev/null
+    ok "postgres: user + database '$name' (database TRỐNG — khôi phục dữ liệu từ Drive, xem README)"
+  else
+    ok "postgres: user '$name' (database đã có)"
+  fi
+}
+
+reprov_redis() {
+  local name="$1" pass prefix keys chans
+  pass="$(env_get "$name" REDIS_PASSWORD)"; [[ -n "$pass" ]] || { warn "redis: thiếu REDIS_PASSWORD"; return 1; }
+  prefix="$(env_get "$name" REDIS_PREFIX)"
+  if [[ -z "$prefix" ]]; then keys="~*"; chans="&*"; else keys="~$name:*"; chans="&$name:*"; fi
+  redis_admin ACL SETUSER "$name" reset on ">$pass" "$keys" "$chans" +@all -@admin -@dangerous +info >/dev/null
+  redis_admin ACL SAVE >/dev/null
+  ok "redis: user '$name' (keys $keys)"
+}
+
+reprov_rabbitmq() {
+  local name="$1" pass; pass="$(env_get "$name" RABBITMQ_PASSWORD)"; [[ -n "$pass" ]] || { warn "rabbitmq: thiếu RABBITMQ_PASSWORD"; return 1; }
+  rmq add_vhost "$name" >/dev/null 2>&1 || true
+  if rmq list_users | awk '{print $1}' | grep -qx "$name"; then
+    printf '%s' "$pass" | rmq change_password "$name" --stdin >/dev/null 2>&1 || rmq change_password "$name" "$pass" >/dev/null
+  else
+    rmq add_user "$name" "$pass" >/dev/null
+  fi
+  rmq set_permissions -p "$name" "$name" ".*" ".*" ".*" >/dev/null
+  ok "rabbitmq: vhost + user '$name'"
+}
+
+reprov_minio() {
+  local name="$1" bucket secret
+  bucket="$(env_get "$name" S3_BUCKET)"; secret="$(env_get "$name" S3_SECRET_KEY)"
+  [[ -n "$bucket" && -n "$secret" ]] || { warn "minio: thiếu S3_BUCKET/S3_SECRET_KEY"; return 1; }
+  printf '{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["s3:*"],"Resource":["arn:aws:s3:::%s","arn:aws:s3:::%s/*"]}]}' \
+    "$bucket" "$bucket" | dc exec -T minio sh -c "cat > /tmp/policy-$name.json"
+  mc_admin mb --ignore-existing "local/$bucket" >/dev/null
+  mc_admin admin user add local "$name" "$secret" >/dev/null
+  mc_admin admin policy create local "$name-rw" "/tmp/policy-$name.json" >/dev/null
+  mc_admin admin policy attach local "$name-rw" --user "$name" >/dev/null 2>&1 || true   # đã gắn rồi thì báo lỗi, bỏ qua
+  dc exec -T minio rm -f "/tmp/policy-$name.json"
+  ok "minio: bucket '$bucket' + access key '$name' (bucket mới tạo thì trống — khôi phục: make minio-restore $bucket)"
+}
+
+cmd_reprovision() {
+  local names=("$@") f n s fail=0
+  if ((${#names[@]} == 0)); then
+    for f in "$PROJECTS_DIR"/*.env; do [[ -f "$f" ]] && names+=("$(basename "$f" .env)"); done
+  fi
+  ((${#names[@]})) || { echo "(chưa có project nào trong projects/)"; return 0; }
+  for n in "${names[@]}"; do
+    require_project "$n"
+    log "$n: $(project_services "$n")"
+    for s in $(project_services "$n"); do "reprov_$s" "$n" || fail=1; done
+  done
+  ((fail == 0)) || die "Có service dựng lại lỗi — xem cảnh báo ở trên"
 }
 
 # ======================================================= Lệnh
@@ -326,7 +422,7 @@ cmd_disable() {
   current="$(project_services "$name")"
   for s in "${services[@]}"; do [[ " $current " == *" $s "* ]] || die "Project '$name' chưa bật $s"; done
   if ! $yes; then
-    warn "Sẽ XOÁ dữ liệu của '$name' trên: ${services[*]} (postgres được dump vào backups/dropped/ trước)."
+    warn "Sẽ XOÁ dữ liệu của '$name' trên: ${services[*]} (postgres và minio được chụp lại lên Drive trước khi xoá; redis/rabbitmq thì không)."
     read -rp "Gõ lại tên project để xác nhận: " c; [[ "$c" == "$name" ]] || die "Huỷ."
   fi
   for s in "${services[@]}"; do
@@ -377,6 +473,7 @@ case "$sub" in
   drop) cmd_drop "$@" ;;
   list) cmd_list ;;
   info) cmd_info "$@" ;;
+  reprovision) cmd_reprovision "$@" ;;
   used)  # service đang được ít nhất 1 project dùng (cho backup/report)
     for f in "$PROJECTS_DIR"/*.env; do [[ -f "$f" ]] && grep -m1 '^INFRA_SERVICES=' "$f" | cut -d= -f2 | tr ',' '\n'; done | sort -u | grep -v '^$' || true ;;
   *) die "Lệnh không hợp lệ: $sub" ;;

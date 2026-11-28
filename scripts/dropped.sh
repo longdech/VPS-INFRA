@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Bản dump chụp ngay trước khi xoá database (make drop / make disable ... postgres): backups/dropped/*.sql.gz
+# Bản chụp ngay trước khi xoá dữ liệu (make drop / make disable): backups/dropped/*.gz
+#   (postgres: <tên>_<ngày>.sql.gz · minio khi chưa có Drive: <bucket>_minio_<ngày>.tar.gz)
 #   dropped.sh upload <file>   upload một file lên Drive ngay sau khi dump (gọi từ project.sh)
 #   dropped.sh sync            upload file nào chưa có trên Drive; xoá bản trên VPS khi đã có trên Drive
 #                              và cũ hơn BACKUP_DROPPED_LOCAL_DAYS ngày (gọi từ backup.sh hằng đêm)
@@ -42,7 +43,7 @@ cmd_upload() {
 
 cmd_sync() {
   shopt -s nullglob
-  local files=("$DROP_DIR"/*.sql.gz)
+  local files=("$DROP_DIR"/*.gz)
   ((${#files[@]})) || return 0
   have_remote || { echo "Chưa kết nối Drive — giữ ${#files[@]} file dropped trên VPS"; return 0; }
 

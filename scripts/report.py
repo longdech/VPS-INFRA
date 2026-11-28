@@ -240,6 +240,8 @@ def collect_backup(r):
         r.error(f"Backup lần gần nhất lỗi {d['failed']}/{d['total']} mục")
     if not d.get("upload"):
         r.warn("Backup chỉ lưu trên VPS, chưa upload lên Drive")
+    if not (INFRA / "config" / "recovery.pub").exists():
+        r.warn("Chưa bật backup cấu hình mã hoá (.env, projects/*.env) — chạy: make recovery-setup")
     rows = [[("✅" if i["status"] == "ok" else "❌") + " " + i["item"], human(i["bytes"]), i["note"]] for i in d["items"]]
     title = (f"Backup — {started:%d/%m %H:%M}, {d['total'] - d['failed']}/{d['total']} OK, "
              f"{d['seconds']}s → {d['remote'] if d.get('upload') else 'chỉ local'}")

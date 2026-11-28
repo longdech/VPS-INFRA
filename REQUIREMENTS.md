@@ -104,7 +104,9 @@ make ps                      # tất cả phải ở trạng thái "running" / "
 ln -sfn "$PWD/infra" ~/.local/bin/infra
 ```
 
-**Khi chuyển từ server cũ sang:** copy `.env` và `projects/*.env` từ server cũ sang **trước khi chạy `make up`**, thay cho bước `make init`. Sau đó khôi phục dữ liệu từ Drive theo [README → Khôi phục](README.md#khôi-phục): roles trước, database sau.
+**Khi chuyển từ server cũ sang:** **không** chạy `make init` và `make up`. Kết nối Drive (mục 5) rồi chạy
+`make restore-all from=<host cũ>`: lệnh tự giải mã `.env` và `projects/*.env` (hỏi mật khẩu khôi phục), khởi động,
+và khôi phục toàn bộ dữ liệu. Chi tiết: [README → Chuyển sang server mới](README.md#chuyển-sang-server-mới).
 
 ---
 
@@ -142,13 +144,22 @@ Chi tiết: [README → Domain & HTTPS](README.md#4-domain--https-caddy).
 
 ---
 
-## 8. Lập lịch (cron)
+## 8. Backup cấu hình mã hoá + lập lịch
 
 ```bash
-crontab -e
+make recovery-setup     # đặt mật khẩu khôi phục (≥ 12 ký tự), chạy trong phiên SSH bình thường
+make backup             # tạo bản cấu hình mã hoá đầu tiên trên Drive
+make recovery-verify    # thử giải mã lại bằng mật khẩu
+git add config/recovery.pub && git commit -m "Add recovery public key" && git push
 ```
 
-Thêm 2 dòng sau, nhớ sửa đường dẫn nếu bạn đặt repo ở chỗ khác:
+Lưu **mật khẩu khôi phục** vào password manager **ngay**.
+
+### Lập lịch (cron)
+
+```bash
+make cron        # tự thêm 2 dòng dưới vào crontab, đúng đường dẫn repo; chạy lại không sinh dòng trùng
+```
 
 ```
 0 2 * * * /home/devops/workspace/infra/infra backup >> /home/devops/workspace/infra/logs/cron.log 2>&1
@@ -157,7 +168,7 @@ Thêm 2 dòng sau, nhớ sửa đường dẫn nếu bạn đặt repo ở chỗ
 
 | Giờ | Việc |
 |---|---|
-| 02:00 | Backup các service đang dùng lên Google Drive, giữ 5 bản. Nếu lỗi thì gửi mail 🚨 ngay |
+| 02:00 | Backup lên Google Drive: Postgres giữ 5 bản, MinIO đồng bộ tăng dần. Nếu lỗi thì gửi mail 🚨 ngay |
 | 08:00, 16:00 | Gửi mail báo cáo tình trạng hạ tầng |
 
 Không cần thêm gì để các container tự chạy lại khi VPS khởi động lại, vì chúng đã có `restart: unless-stopped` và Docker được bật cùng hệ thống.
@@ -183,20 +194,19 @@ crontab -l                               # có đủ 2 dòng backup và report
 - [ ] `rclone lsd gdrive:` liệt kê được thư mục
 - [ ] `make backup` có file trên `gdrive:infra_backups/<host>/`
 - [ ] `make report` gửi được mail tới hộp thư
-- [ ] `crontab -l` có 2 dòng
-- [ ] Đã lưu bản sao `.env` vào password manager
+- [ ] `crontab -l` có 2 dòng (`make cron`)
+- [ ] `make recovery-verify` giải mã được bản cấu hình mới nhất
+- [ ] Mật khẩu khôi phục đã nằm trong password manager
 
 ---
 
 ## 10. Những thứ cần giữ / sao lưu ngoài server
 
-Mất các file dưới đây thì không khôi phục lại được bằng backup trên Drive:
-
-| File | Vì sao |
+| Thứ cần giữ | Vì sao |
 |---|---|
-| `.env` | Mật khẩu admin của mọi service, cấu hình Gmail |
-| `projects/*.env` | Credentials của từng project mà các app đang dùng |
+| **Mật khẩu khôi phục** (password manager) | Không có nó thì không giải mã được `.env` và `projects/*.env` trên Drive. Đây là thứ **duy nhất** bạn phải tự giữ |
+| `.env`, `projects/*.env` | Đã được backup mã hoá lên Drive mỗi đêm (sau khi `make recovery-setup`). Chưa setup thì phải tự lưu bản sao |
 | Volume `infra_caddy_data` | Chứng chỉ HTTPS. Mất thì Caddy tự xin lại, nhưng xin lại nhiều lần dễ bị Let's Encrypt chặn vài ngày. **Không** `docker volume rm` |
 | `~/.config/rclone/rclone.conf` | Token Google Drive. Mất thì chỉ cần chạy lại `rclone config`, nhưng **không được để lộ** |
 
-Dữ liệu (database, Redis, RabbitMQ, MinIO) đã được backup lên Drive mỗi ngày.
+Dữ liệu Postgres và MinIO đã được backup lên Drive mỗi ngày. Redis và RabbitMQ không backup dữ liệu (cache, hàng đợi tạm); tài khoản dựng lại bằng `make reprovision`.

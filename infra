@@ -24,6 +24,8 @@ Usage: ./infra <lệnh> [tham số]
   drop <name>           Xoá project (dump DB trước khi xoá)
   list                  Bảng project × service
   info <name>           Service + credentials của project
+  reprovision [name..]  Dựng lại user/quyền/vhost/bucket từ projects/*.env, giữ mật khẩu cũ (dựng lại server)
+  minio-restore <bucket> [đường dẫn Drive]  Khôi phục bucket từ Drive về MinIO
 
   site <domain> <app:port>  Đưa app ra domain qua Caddy (HTTPS tự động)
                         upstream "host:3000" = app chạy thẳng trên host (pm2...)
@@ -31,6 +33,11 @@ Usage: ./infra <lệnh> [tham số]
   sites                 Danh sách domain + trạng thái upstream
   reload                Kiểm tra cú pháp Caddy rồi nạp lại (sau khi sửa tay sites/*.caddy)
   names                 Kiểm tra tên container trùng trong network infra
+
+  recovery-setup [--force]  Tạo khoá + đặt MẬT KHẨU KHÔI PHỤC cho backup cấu hình mã hoá (một lần)
+  recovery-verify       Thử giải mã bản cấu hình mới nhất trên Drive (hỏi mật khẩu)
+  restore-all [--from host] [--force]  Dựng lại toàn bộ từ Drive (server mới)
+  cron                  Cài lịch: backup 2h, mail báo cáo 8h + 16h
 
   backup                Backup các service đang dùng -> Google Drive
   status                Tình trạng hạ tầng (text)
@@ -58,13 +65,23 @@ case "$cmd" in
   ps)       docker compose ps ;;
   logs)     docker compose logs -f --tail=100 "$@" ;;
   pull)     docker compose pull && docker compose up -d ;;
-  new|enable|disable|drop|list|info|used) "$S/project.sh" "$cmd" "$@" ;;
+  new|enable|disable|drop|list|info|used|reprovision) "$S/project.sh" "$cmd" "$@" ;;
+  minio-restore) "$S/minio-sync.sh" restore "$@" ;;
   env)      "$S/project.sh" info "$@" ;;
   site)     "$S/site.sh" add "$@" ;;
   unsite)   "$S/site.sh" rm "$@" ;;
   sites)    "$S/site.sh" list ;;
   reload)   "$S/site.sh" reload ;;
   names)    "$S/site.sh" names ;;
+  recovery-setup)  "$S/recovery.sh" setup "$@" ;;
+  recovery-verify) "$S/recovery.sh" verify ;;
+  restore-all)     "$S/restore.sh" "$@" ;;
+  cron)
+    mkdir -p "$INFRA_DIR/logs"
+    b="0 2 * * * $INFRA_DIR/infra backup >> $INFRA_DIR/logs/cron.log 2>&1"
+    r="0 8,16 * * * $INFRA_DIR/infra report >> $INFRA_DIR/logs/cron.log 2>&1"
+    { crontab -l 2>/dev/null | grep -vF "$INFRA_DIR/infra backup" | grep -vF "$INFRA_DIR/infra report" || true; echo "$b"; echo "$r"; } | crontab -
+    echo "Đã cài lịch (crontab -l):"; crontab -l | grep -F "$INFRA_DIR/infra" ;;
   report)   python3 -I "$S/report.py" "$@" ;;
   backup)   "$S/backup.sh" ;;
   status)   "$S/status.sh" ;;

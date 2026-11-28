@@ -1,10 +1,11 @@
 #!/usr/bin/env bash
 #
-# Backup toàn bộ hạ tầng infra, upload lên Google Drive qua rclone.
-#   - Postgres : roles (globals) + từng database -> .sql.gz (SQL thuần, kiểm tra toàn vẹn)
-#   - Redis    : dump.rdb + users.acl -> .tar.gz
-#   - RabbitMQ : definitions (vhost, user, queue, exchange...) -> .json.gz
-#   - MinIO    : từng bucket -> .tar.gz (BACKUP_MINIO=auto|false)
+# Backup hạ tầng infra lên Google Drive qua rclone.
+#   - Postgres : roles (globals) + từng database -> .sql.gz (SQL thuần, kiểm tra toàn vẹn), giữ BACKUP_DRIVE_KEEP bản
+#   - MinIO    : đồng bộ tăng dần từng bucket + lịch sử file xoá/ghi đè (scripts/minio-sync.sh; BACKUP_MINIO=auto|false)
+#   - Cấu hình : .env + projects/*.env, MÃ HOÁ bằng config/recovery.pub (scripts/recovery.sh), giữ BACKUP_DRIVE_KEEP bản
+#   - Redis, RabbitMQ: KHÔNG backup dữ liệu (cache/hàng đợi tạm, đã persist trên volume).
+#     Tài khoản của project dựng lại từ projects/*.env bằng: make reprovision
 # Chỉ backup service đang được ít nhất một project dùng (INFRA_SERVICES trong projects/*.env).
 # Có lỗi -> gửi mail cảnh báo ngay (nếu đã cấu hình REPORT_* trong .env).
 #
@@ -51,7 +52,7 @@ if ! flock -n 9; then
 fi
 
 # ---------- Kiểm tra môi trường ----------
-for dep in docker gzip zcat flock stat find tar; do
+for dep in docker gzip zcat flock stat find; do
   command -v "$dep" >/dev/null 2>&1 || { blog "ERROR: thiếu lệnh $dep"; exit 1; }
 done
 
@@ -66,9 +67,6 @@ else
   blog "WARN: chưa cài rclone — chỉ lưu local (${LOCAL_KEEP_DAYS} ngày)"
 fi
 
-for c in infra-postgres infra-redis infra-rabbitmq; do
-  docker ps --format '{{.Names}}' | grep -qx "$c" || { blog "ERROR: container $c không chạy"; exit 1; }
-done
 
 # ---------- Ghi nhận kết quả ----------
 RESULTS=()
@@ -166,57 +164,38 @@ backup_pg_db() {
   finish "postgres/$db" "$file" "postgres/$db" "$db" "$start"
 }
 
-# ---------- Redis ----------
-backup_redis() {
-  CUR="redis"
-  local dir="$BACKUP_DIR/redis" file start=$SECONDS tmp
-  mkdir -p "$dir"; file="$dir/redis_backup_${DATE}.tar.gz"
-  blog "Bắt đầu snapshot -> $file"
-  local before; before=$(redis_admin LASTSAVE | tr -d '\r')
-  redis_admin BGSAVE >/dev/null 2>&1
-  for _ in $(seq 1 120); do
-    [[ "$(redis_admin LASTSAVE | tr -d '\r')" != "$before" ]] && break
-    sleep 1
-  done
-  tmp=$(mktemp -d)
-  if ! docker cp infra-redis:/data/users.acl "$tmp/users.acl" >/dev/null 2>&1; then
-    blog "ERROR: không lấy được users.acl"; rm -rf "$tmp"; record redis failed 0 $((SECONDS - start)) "copy failed"; return
-  fi
-  docker cp infra-redis:/data/dump.rdb "$tmp/dump.rdb" >/dev/null 2>&1 || blog "WARN: chưa có dump.rdb (Redis trống)"
-  if ! tar -C "$tmp" -czf "$file" . || ! gzip -t "$file"; then
-    blog "ERROR: nén thất bại"; rm -rf "$tmp" "$file"; record redis failed 0 $((SECONDS - start)) "archive failed"; return
-  fi
-  rm -rf "$tmp"
-  finish redis "$file" "redis" "redis" "$start"
-}
-
-# ---------- RabbitMQ ----------
-backup_rabbitmq() {
-  CUR="rabbitmq"
-  local dir="$BACKUP_DIR/rabbitmq" file start=$SECONDS
-  mkdir -p "$dir"; file="$dir/rabbitmq_backup_${DATE}.json.gz"
-  blog "Bắt đầu export definitions -> $file"
-  if ! dc exec -T rabbitmq rabbitmqctl -q export_definitions - | gzip > "$file" \
-     || ! gzip -t "$file" || ! zcat "$file" | grep -q '"rabbit_version"'; then
-    blog "ERROR: export thất bại"; rm -f "$file"; record rabbitmq failed 0 $((SECONDS - start)) "export failed"; return
-  fi
-  finish rabbitmq "$file" "rabbitmq" "rabbitmq" "$start"
-}
-
 # ---------- MinIO (từng bucket) ----------
 backup_minio_bucket() {
   local bucket="$1"; CUR="minio:$bucket"
-  local dir="$BACKUP_DIR/minio/$bucket" file start=$SECONDS tmpd="/tmp/mirror-$bucket"
-  mkdir -p "$dir"; file="$dir/${bucket}_backup_${DATE}.tar.gz"
-  blog "Bắt đầu mirror bucket -> $file"
-  if ! dc exec -T minio sh -c "rm -rf $tmpd && mkdir -p $tmpd" \
-     || ! mc_admin mirror --quiet --overwrite "local/$bucket" "$tmpd" >/dev/null 2>>"$LOG_FILE" \
-     || ! docker cp "infra-minio:$tmpd/." - | gzip > "$file" || ! gzip -t "$file"; then   # image minio không có tar
-    blog "ERROR: backup bucket thất bại"; rm -f "$file"; dc exec -T minio rm -rf "$tmpd"
-    record "minio/$bucket" failed 0 $((SECONDS - start)) "mirror failed"; return
+  local start=$SECONDS out rc res bytes
+  if ! $UPLOAD; then
+    blog "WARN: chưa kết nối Drive — bỏ qua bucket (MinIO chỉ backup bằng đồng bộ lên Drive)"
+    record "minio/$bucket" failed 0 0 "no drive"; return
   fi
-  dc exec -T minio rm -rf "$tmpd"
-  finish "minio/$bucket" "$file" "minio/$bucket" "$bucket" "$start"
+  blog "Bắt đầu đồng bộ bucket -> $REMOTE_BASE/minio/$bucket"
+  out="$("$INFRA_DIR/scripts/minio-sync.sh" sync "$bucket" 2>&1)"; rc=$?
+  while IFS= read -r l; do [[ -n "$l" && "$l" != RESULT* ]] && blog "$l"; done <<<"$out"
+  res="$(grep '^RESULT ' <<<"$out" | tail -1)"
+  bytes="$(grep -o 'bytes=[0-9]*' <<<"$res" | cut -d= -f2)"
+  if [[ $rc -eq 0 && -n "$res" ]]; then
+    record "minio/$bucket" ok "${bytes:-0}" $((SECONDS - start)) "sync: $(grep -o 'files=[0-9]*' <<<"$res" | cut -d= -f2) file, +$(grep -o 'copied=[0-9]*' <<<"$res" | cut -d= -f2) mới/sửa"
+  else
+    record "minio/$bucket" failed 0 $((SECONDS - start)) "sync failed"
+  fi
+}
+
+# ---------- Cấu hình bí mật (mã hoá) ----------
+backup_config() {
+  CUR="config"
+  local dir="$BACKUP_DIR/config" file start=$SECONDS
+  if [[ ! -f "$INFRA_DIR/config/recovery.pub" ]]; then
+    blog "WARN: chưa bật backup cấu hình (.env, projects/*.env) — chạy: make recovery-setup"; return
+  fi
+  mkdir -p "$dir"; file="$dir/config_backup_${DATE}.tar"
+  if ! "$INFRA_DIR/scripts/recovery.sh" pack "$file" 2>>"$LOG_FILE"; then
+    blog "ERROR: tạo bản cấu hình mã hoá thất bại"; rm -f "$file"; record config failed 0 $((SECONDS - start)) "pack failed"; return
+  fi
+  finish config "$file" "config" "config" "$start"
 }
 
 # ---------- Dọn file local ----------
@@ -233,25 +212,30 @@ USED=" $("$INFRA_DIR/scripts/project.sh" used | tr '\n' ' ') "
 uses() { [[ "$USED" == *" $1 "* ]]; }
 blog "===== Bắt đầu backup (upload=$UPLOAD, đích=$REMOTE_BASE, services đang dùng:${USED% }) ====="
 
-if uses postgres; then
+running() { [[ "$(docker inspect -f '{{.State.Running}}' "$1" 2>/dev/null)" == "true" ]]; }
+
+if uses postgres && ! running infra-postgres; then
+  CUR="postgres"; blog "ERROR: container infra-postgres không chạy"; record "postgres" failed 0 0 "container down"
+elif uses postgres; then
   backup_pg_globals
   for db in $(psql_admin -c "SELECT datname FROM pg_database WHERE NOT datistemplate AND datname <> 'postgres' ORDER BY 1"); do
     backup_pg_db "$db"
   done
 fi
-uses redis && backup_redis
-uses rabbitmq && backup_rabbitmq
-if uses minio && [[ "${BACKUP_MINIO:-auto}" != "false" ]]; then
+if uses minio && [[ "${BACKUP_MINIO:-auto}" != "false" ]] && ! running infra-minio; then
+  CUR="minio"; blog "ERROR: container infra-minio không chạy"; record "minio" failed 0 0 "container down"
+elif uses minio && [[ "${BACKUP_MINIO:-auto}" != "false" ]]; then
   for f in "$PROJECTS_DIR"/*.env; do
     grep -q '^INFRA_SERVICES=.*minio' "$f" 2>/dev/null || continue
     b="$(grep -m1 '^S3_BUCKET=' "$f" | cut -d= -f2)"
     [[ -n "$b" ]] && backup_minio_bucket "$b"
   done
 fi
-[[ "$USED" == "  " ]] && blog "Chưa có project nào dùng service — không có gì để backup"
+uses postgres || uses minio || blog "Không có project nào dùng postgres/minio"
+backup_config
 cleanup_local
 
-if $UPLOAD && compgen -G "$BACKUP_DIR/dropped/*.sql.gz" >/dev/null; then
+if $UPLOAD && compgen -G "$BACKUP_DIR/dropped/*.gz" >/dev/null; then
   CUR="dropped"; t0=$SECONDS
   out="$("$INFRA_DIR/scripts/dropped.sh" sync 2>&1)"; rc=$?
   while IFS= read -r l; do [[ -n "$l" ]] && blog "$l"; done <<<"$out"
