@@ -1,7 +1,6 @@
-# Hạ tầng dùng chung: Postgres, Redis (hàng đợi) + Redis cache, RabbitMQ, MinIO và Caddy (reverse proxy)
-# Các repo app gắn vào network "infra" và kết nối bằng tên service.
-# Port chỉ bind vào ${BIND_IP} (mặc định 127.0.0.1) -> truy cập từ máy local qua SSH tunnel.
-# Riêng Caddy publish 80/443 ra internet; app KHÔNG tự publish port — đi qua Caddy (make site ...).
+# Hạ tầng dev trên Windows (Docker Desktop): Postgres, Redis (hàng đợi) + Redis cache, RabbitMQ, MinIO.
+# Cùng image/phiên bản với VPS. App chạy trong Docker gắn vào network "infra" và kết nối bằng tên service;
+# app chạy thẳng trên Windows kết nối qua localhost (port bind vào ${BIND_IP}, mặc định 127.0.0.1).
 
 name: infra
 
@@ -21,8 +20,6 @@ volumes:
   redis_cache_data:
   rabbitmq_data:
   minio_data:
-  caddy_data:      # chứng chỉ Let's Encrypt — KHÔNG xoá (mất là phải xin lại, dễ dính rate limit)
-  caddy_config:
 
 services:
   postgres:
@@ -140,28 +137,3 @@ services:
       timeout: 5s
       retries: 5
 
-
-  caddy:
-    <<: *restart
-    image: caddy:2.11.9-alpine          # ghim phiên bản; nâng cấp bằng cách sửa tag rồi make up
-    container_name: infra-caddy
-    entrypoint: ["sh", "/etc/caddy/start.sh"]
-    environment:
-      ACME_EMAIL: ${ACME_EMAIL:-}
-      TZ: ${TZ}
-    ports:
-      - "${PUBLIC_IP:-0.0.0.0}:80:80"
-      - "${PUBLIC_IP:-0.0.0.0}:443:443"
-      - "${PUBLIC_IP:-0.0.0.0}:443:443/udp"   # HTTP/3
-    volumes:
-      - ./config/caddy:/etc/caddy:ro    # Caddyfile + sites/*.caddy
-      - caddy_data:/data
-      - caddy_config:/config
-    extra_hosts:
-      - "host.docker.internal:host-gateway"   # trỏ tới app chạy thẳng trên host (pm2...), xem README
-    networks: [infra]
-    healthcheck:
-      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:2019/config/"]
-      interval: 30s
-      timeout: 5s
-      retries: 3

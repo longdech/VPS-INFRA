@@ -1,0 +1,5 @@
+# Mọi file text dùng LF, kể cả khi Git trên Windows bật core.autocrlf=true.
+# Bắt buộc: config/redis/*.sh được mount vào container Linux, CRLF làm Redis không khởi động được;
+# script bash cũng lỗi với CRLF.
+* text=auto eol=lf
+*.cmd text eol=crlf

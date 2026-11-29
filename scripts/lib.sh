@@ -2,7 +2,11 @@
 # Hàm dùng chung cho các script trong infra/
 set -euo pipefail
 
-INFRA_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+# Chạy trong Git Bash trên Windows:
+# - INFRA_DIR dạng D:/... (pwd -W) để docker.exe hiểu được
+# - MSYS_NO_PATHCONV: không để Git Bash đổi đường dẫn trong container (/tmp/..., /data...) thành C:/Program Files/Git/...
+export MSYS_NO_PATHCONV=1
+INFRA_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && { pwd -W 2>/dev/null || pwd; })"
 PROJECTS_DIR="$INFRA_DIR/projects"
 BACKUP_DIR="$INFRA_DIR/backups"
 cd "$INFRA_DIR"
@@ -17,6 +21,7 @@ if ! err="$(set -a; source "$INFRA_DIR/.env" 2>&1 >/dev/null)" || [[ -n "$err" ]
   exit 1
 fi
 set -a; source "$INFRA_DIR/.env"; set +a
+unset TZ   # Git Bash không có dữ liệu múi giờ IANA (Asia/Ho_Chi_Minh) -> giờ sai thành UTC; compose vẫn đọc TZ từ .env
 
 dc() { docker compose --project-directory "$INFRA_DIR" "$@"; }
 

@@ -3,6 +3,3 @@ projects/*.env
 backups/*
 !backups/.gitkeep
 !projects/.gitkeep
-logs/*
-!logs/.gitkeep
-__pycache__/

@@ -11,8 +11,7 @@
 #   ./infra list
 #
 # Credentials: projects/<name>.env — mỗi service một khối "# >>> svc ... # <<< svc".
-# Dòng INFRA_SERVICES=... trong file là nguồn sự thật về service project đang dùng
-# (backup.sh và report.py đọc dòng này).
+# Dòng INFRA_SERVICES=... trong file là nguồn sự thật về service project đang dùng.
 source "$(dirname "$0")/lib.sh"
 
 ALL_SERVICES=(postgres redis rabbitmq minio)
@@ -146,7 +145,6 @@ drop_postgres() {
   ( umask 077; : > "$f" )                                  # dump chứa dữ liệu thật -> chỉ owner đọc được
   if dc exec -T postgres pg_dump -U "$POSTGRES_USER" -d "$name" 2>/dev/null | gzip > "$f" && zcat "$f" | tail -n 5 | grep -q "dump complete"; then
     ok "postgres: đã dump trước khi xoá -> backups/dropped/$(basename "$f")"
-    "$INFRA_DIR/scripts/dropped.sh" upload "$f" || true
   else
     rm -f "$f"; warn "postgres: không dump được (DB có thể không tồn tại)"
   fi
@@ -239,22 +237,17 @@ S3_FORCE_PATH_STYLE=true
 EOF
 }
 
-# Chụp bucket trước khi xoá: có Drive -> sync lần cuối rồi chuyển sang dropped/minio/ trên Drive (không upload lại);
-# chưa có Drive -> nén ra backups/dropped/<bucket>_minio_<ngày>.tar.gz. Chụp lỗi -> KHÔNG xoá.
+# Chụp bucket trước khi xoá: nén ra backups/dropped/<bucket>_minio_<ngày>.tar.gz. Chụp lỗi -> KHÔNG xoá.
+# Image minio không có tar -> mirror ra thư mục trong container rồi docker cp | gzip.
 snapshot_minio() {
-  local bucket="$1" rc=0 out
-  out="$("$INFRA_DIR/scripts/minio-sync.sh" archive "$bucket" 2>&1)" || rc=$?
-  if [[ $rc -eq 0 ]]; then ok "minio: $(tail -1 <<<"$out")"; return 0; fi
-  if [[ $rc -ne 3 ]]; then echo "$out" | tail -3 >&2; return 1; fi
-  # chưa kết nối Drive: nén local (image minio không có tar -> mirror ra thư mục rồi docker cp | gzip)
-  local tmpd="/tmp/mirror-$bucket" f
+  local bucket="$1" tmpd="/tmp/mirror-$bucket" f
   mkdir -p "$BACKUP_DIR/dropped"; f="$BACKUP_DIR/dropped/${bucket}_minio_$(date +%Y%m%d_%H%M%S).tar.gz"
   ( umask 077; : > "$f" )
   if dc exec -T minio sh -c "rm -rf $tmpd && mkdir -p $tmpd" \
      && mc_admin mirror --quiet --overwrite "local/$bucket" "$tmpd" >/dev/null \
      && docker cp "infra-minio:$tmpd/." - | gzip > "$f" && gzip -t "$f"; then
     dc exec -T minio rm -rf "$tmpd"
-    ok "minio: chưa có Drive — đã nén bucket -> backups/dropped/$(basename "$f")"
+    ok "minio: đã nén bucket -> backups/dropped/$(basename "$f")"
     return 0
   fi
   dc exec -T minio rm -rf "$tmpd"; rm -f "$f"; return 1
@@ -263,7 +256,7 @@ snapshot_minio() {
 drop_minio() {
   local name="$1" bucket; bucket="$(bucket_of "$1")"
   if mc_admin ls "local/$bucket" >/dev/null 2>&1; then
-    snapshot_minio "$bucket" || die "minio: không chụp được bucket '$bucket' — CHƯA xoá. Kiểm tra Drive rồi chạy lại lệnh."
+    snapshot_minio "$bucket" || die "minio: không nén được bucket '$bucket' — CHƯA xoá."
   fi
   mc_admin rb --force "local/$bucket" >/dev/null 2>&1 || true
   mc_admin admin user remove local "$name" >/dev/null 2>&1 || true
@@ -285,13 +278,13 @@ reprov_postgres() {
     psql_admin -c "CREATE ROLE \"$name\" LOGIN $attr PASSWORD '$pass';" >/dev/null
   fi
   [[ "$attr" == CREATEROLE ]] && psql_admin -c "ALTER ROLE \"$name\" SET createrole_self_grant = 'set, inherit';" >/dev/null
-  # Role con (migrator, app, readonly...) không có mật khẩu trong projects/*.env -> lấy từ bản dump roles trên Drive
-  [[ "$attr" == CREATEROLE ]] && ok "postgres: '$name' có CREATEROLE — role con: $(pg_subroles "$name" | xargs | sed 's/^$/(chưa có — khôi phục bản dump roles trước nếu cần)/')"
+  # Role con (migrator, app, readonly...) không có mật khẩu trong projects/*.env -> repo tự tạo lại
+  [[ "$attr" == CREATEROLE ]] && ok "postgres: '$name' có CREATEROLE — role con: $(pg_subroles "$name" | xargs | sed 's/^$/(chưa có)/')"
   if [[ -z "$(psql_admin -c "SELECT 1 FROM pg_database WHERE datname='$name'")" ]]; then
     psql_admin -c "CREATE DATABASE \"$name\" OWNER \"$name\";" -c "REVOKE ALL ON DATABASE \"$name\" FROM PUBLIC;" >/dev/null
     dc exec -T postgres psql -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" -d "$name" -q \
       -c "ALTER SCHEMA public OWNER TO \"$name\"; REVOKE ALL ON SCHEMA public FROM PUBLIC;" >/dev/null
-    ok "postgres: user + database '$name' (database TRỐNG — khôi phục dữ liệu từ Drive, xem README)"
+    ok "postgres: user + database '$name' (database TRỐNG)"
   else
     ok "postgres: user '$name' (database đã có)"
   fi
@@ -330,7 +323,7 @@ reprov_minio() {
   mc_admin admin policy create local "$name-rw" "/tmp/policy-$name.json" >/dev/null
   mc_admin admin policy attach local "$name-rw" --user "$name" >/dev/null 2>&1 || true   # đã gắn rồi thì báo lỗi, bỏ qua
   dc exec -T minio rm -f "/tmp/policy-$name.json"
-  ok "minio: bucket '$bucket' + access key '$name' (bucket mới tạo thì trống — khôi phục: make minio-restore $bucket)"
+  ok "minio: bucket '$bucket' + access key '$name'"
 }
 
 cmd_reprovision() {
@@ -398,7 +391,7 @@ cmd_new() {
 # ===== Infra credentials cho project: $name =====
 # Tạo lúc $(date '+%Y-%m-%d %H:%M:%S'). Copy các dòng cần thiết vào .env của repo.
 # Host bên dưới là tên service trong Docker network "infra".
-# Kết nối từ máy local qua SSH tunnel: thay host bằng localhost (port giữ nguyên).
+# App chạy thẳng trên Windows (không trong Docker): host = localhost; riêng redis-cache dùng port 6380.
 # Bật thêm service: ./infra enable $name   ·   Tắt: ./infra disable $name <service>
 INFRA_PROJECT=$name
 INFRA_SERVICES=
@@ -456,7 +449,7 @@ cmd_disable() {
   current="$(project_services "$name")"
   for s in "${services[@]}"; do [[ " $current " == *" $s "* ]] || die "Project '$name' chưa bật $s"; done
   if ! $yes; then
-    warn "Sẽ XOÁ dữ liệu của '$name' trên: ${services[*]} (postgres và minio được chụp lại lên Drive trước khi xoá; redis/rabbitmq thì không)."
+    warn "Sẽ XOÁ dữ liệu của '$name' trên: ${services[*]} (postgres và minio được nén vào backups/dropped/ trước khi xoá; redis/rabbitmq thì không)."
     read -rp "Gõ lại tên project để xác nhận: " c; [[ "$c" == "$name" ]] || die "Huỷ."
   fi
   for s in "${services[@]}"; do
@@ -501,7 +494,7 @@ cmd_createrole() {
   if [[ "$action" == grant ]]; then
     ok "postgres: '$name' được tạo role con${subs:+ (đang có: $subs)}"
     echo "   Đặt tên role con bắt đầu bằng '${name}_' để không trùng tên project khác."
-    echo "   Mật khẩu role con không lưu trong projects/$name.env — giữ trong .env của repo; backup roles hằng đêm có lưu."
+    echo "   Mật khẩu role con không lưu trong projects/$name.env — giữ trong .env của repo."
   else
     ok "postgres: đã thu CREATEROLE của '$name'${subs:+ — role con vẫn giữ, vẫn đăng nhập được: $subs}"
   fi
@@ -536,7 +529,5 @@ case "$sub" in
   reprovision) cmd_reprovision "$@" ;;
   grant-createrole)  cmd_createrole grant "$@" ;;
   revoke-createrole) cmd_createrole revoke "$@" ;;
-  used)  # service đang được ít nhất 1 project dùng (cho backup/report)
-    for f in "$PROJECTS_DIR"/*.env; do [[ -f "$f" ]] && grep -m1 '^INFRA_SERVICES=' "$f" | cut -d= -f2 | tr ',' '\n'; done | sort -u | grep -v '^$' || true ;;
   *) die "Lệnh không hợp lệ: $sub" ;;
 esac
