@@ -4,7 +4,6 @@ set -euo pipefail
 
 INFRA_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 PROJECTS_DIR="$INFRA_DIR/projects"
-BACKUP_DIR="$INFRA_DIR/backups"
 cd "$INFRA_DIR"
 
 if [[ ! -f "$INFRA_DIR/.env" ]]; then
@@ -19,6 +18,8 @@ fi
 set -a; source "$INFRA_DIR/.env"; set +a
 
 dc() { docker compose --project-directory "$INFRA_DIR" "$@"; }
+
+sed_i() { sed -i '' "$@"; }   # macOS (BSD sed): -i bắt buộc có đuôi file sao lưu, '' = không tạo
 
 gen_secret() { openssl rand -hex "${1:-24}"; }
 

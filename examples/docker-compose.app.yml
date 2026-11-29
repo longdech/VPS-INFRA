@@ -1,30 +1,27 @@
-# Ví dụ docker-compose.yml đặt trong repo app.
-# 1) Trên server:      make new shop
-# 2) Copy credentials: cp ~/workspace/infra/projects/shop.env ~/workspace/shop/.env
-# 3) Trong repo app:   docker compose up -d --build
-# 4) Ra domain:        make site shop.example.com shop-app:3000     (chạy trong ~/workspace/infra)
+# Ví dụ docker-compose.yml đặt trong repo app (chạy local trên MacBook, network "infra").
+# 1) Trong repo infra:  make new shop
+# 2) Copy credentials:  cp ~/Developer/VPS-INFRA/projects/shop.env ~/Developer/shop/.env
+# 3) Trong repo app:    docker compose up -d --build
 #
 # QUY ƯỚC TÊN (mọi repo dùng chung network "infra"):
 #   - Mỗi container đặt container_name riêng, có tiền tố tên project: shop-app, shop-worker...
-#   - KHÔNG đặt tên service/container trùng: postgres, redis, redis-cache, rabbitmq, minio, caddy
+#   - KHÔNG đặt tên service/container trùng: postgres, redis, redis-cache, rabbitmq, minio
 #     (nếu repo cần redis riêng thì đặt tên khác và KHÔNG gắn nó vào network infra)
 #   - Kiểm tra: make names
 #
-# KHÔNG publish port (ports: "3000:3000") — Docker vượt qua ufw, app sẽ lộ ra internet.
-# Ra ngoài thì đi qua Caddy (make site). Cần gọi thử từ chính VPS thì chỉ bind 127.0.0.1:
-#   ports: ["127.0.0.1:3000:3000"]
+# Mở app trên trình duyệt: publish port chỉ trên 127.0.0.1 (không có Caddy trên MacBook):
+#   ports: ["127.0.0.1:3000:3000"]   -> http://localhost:3000
 
 services:
   app:
     build: .
-    container_name: shop-app        # tên Caddy dùng để gọi tới: make site <domain> shop-app:3000
+    container_name: shop-app
     restart: unless-stopped
     env_file: .env                  # DATABASE_URL, REDIS_URL (hàng đợi), REDIS_CACHE_URL (cache/session), AMQP_URL, S3_*...
     networks: [infra]
-    # App nằm sau Caddy: tin header X-Forwarded-For/Proto để lấy IP thật của client và biết là HTTPS
-    #   Express: app.set('trust proxy', true) · Django: SECURE_PROXY_SSL_HEADER · Laravel: TrustProxies
+    ports: ["127.0.0.1:3000:3000"]  # chỉ máy này truy cập được: http://localhost:3000
 
-  # worker dùng chung image, cùng .env — không cần ra domain
+  # worker dùng chung image, cùng .env
   # worker:
   #   build: .
   #   container_name: shop-worker

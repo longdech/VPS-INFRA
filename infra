@@ -1,6 +1,11 @@
 #!/usr/bin/env bash
-# Công cụ quản lý hạ tầng dùng chung. Chạy: infra help  (hoặc make help)
+# Hạ tầng dùng chung chạy local trên MacBook (nhánh macbook-dev). Chạy: infra help  (hoặc make help)
 set -euo pipefail
+# Script dùng mảng kết hợp (bash ≥ 4), macOS chỉ có sẵn bash 3.2
+if (( BASH_VERSINFO[0] < 4 )); then
+  echo "Cần bash ≥ 4 (đang chạy $BASH_VERSION). Cài: brew install bash  — rồi mở terminal mới." >&2
+  exit 1
+fi
 INFRA_DIR="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)"   # chạy được qua symlink
 cd "$INFRA_DIR"
 S="$INFRA_DIR/scripts"
@@ -20,34 +25,19 @@ Usage: ./infra <lệnh> [tham số]
   new <name>            Tạo project — hiện menu tick chọn service
       [--services postgres,redis,rabbitmq,minio] [--redis-full]
   enable <name> [svc..] Bật thêm service cho project (không truyền svc -> menu)
-  disable <name> <svc..> Tắt service (xoá dữ liệu service đó; postgres được dump trước)
-  drop <name>           Xoá project (dump DB trước khi xoá)
+  disable <name> <svc..> Tắt service (XOÁ dữ liệu service đó, không có backup)
+  drop <name>           Xoá project (XOÁ dữ liệu, không có backup)
   list                  Bảng project × service
   info <name>           Service + credentials của project
-  grant-createrole <name>   Cho user postgres của project tạo role con (migrator, app, readonly... do repo tự quyết)
+  grant-createrole <name>   Cho user postgres của project tạo role con (migrator, app, readonly...)
   revoke-createrole <name>  Thu lại quyền tạo role (role con đã tạo vẫn giữ)
-  reprovision [name..]  Dựng lại user/quyền/vhost/bucket từ projects/*.env, giữ mật khẩu cũ (dựng lại server)
-  minio-restore <bucket> [đường dẫn Drive]  Khôi phục bucket từ Drive về MinIO
-
-  site <domain> <app:port>  Đưa app ra domain qua Caddy (HTTPS tự động)
-                        upstream "host:3000" = app chạy thẳng trên host (pm2...)
-  unsite <domain>       Gỡ domain
-  sites                 Danh sách domain + trạng thái upstream
-  reload                Kiểm tra cú pháp Caddy rồi nạp lại (sau khi sửa tay sites/*.caddy)
   names                 Kiểm tra tên container trùng trong network infra
 
-  recovery-setup [--force]  Tạo khoá + đặt MẬT KHẨU KHÔI PHỤC cho backup cấu hình mã hoá (một lần)
-  recovery-verify       Thử giải mã bản cấu hình mới nhất trên Drive (hỏi mật khẩu)
-  restore-all [--from host] [--force]  Dựng lại toàn bộ từ Drive (server mới)
-  cron                  Cài lịch: backup 2h, mail báo cáo 8h + 16h
-
-  backup                Backup các service đang dùng -> Google Drive
   status                Tình trạng hạ tầng (text)
-  report [--print|--html FILE|--alert "..."]  Gửi mail báo cáo
-  tunnel                In lệnh SSH tunnel để kết nối từ máy local
-  ui                    Danh sách giao diện quản trị + tài khoản
+  ui                    Địa chỉ + tài khoản admin các service
 EOF
 }
+
 
 cmd="${1:-help}"; shift || true
 case "$cmd" in
@@ -67,43 +57,17 @@ case "$cmd" in
   ps)       docker compose ps ;;
   logs)     docker compose logs -f --tail=100 "$@" ;;
   pull)     docker compose pull && docker compose up -d ;;
-  new|enable|disable|drop|list|info|used|reprovision|grant-createrole|revoke-createrole) "$S/project.sh" "$cmd" "$@" ;;
-  minio-restore) "$S/minio-sync.sh" restore "$@" ;;
-  env)      "$S/project.sh" info "$@" ;;
-  site)     "$S/site.sh" add "$@" ;;
-  unsite)   "$S/site.sh" rm "$@" ;;
-  sites)    "$S/site.sh" list ;;
-  reload)   "$S/site.sh" reload ;;
-  names)    "$S/site.sh" names ;;
-  recovery-setup)  "$S/recovery.sh" setup "$@" ;;
-  recovery-verify) "$S/recovery.sh" verify ;;
-  restore-all)     "$S/restore.sh" "$@" ;;
-  cron)
-    mkdir -p "$INFRA_DIR/logs"
-    b="0 2 * * * $INFRA_DIR/infra backup >> $INFRA_DIR/logs/cron.log 2>&1"
-    r="0 8,16 * * * $INFRA_DIR/infra report >> $INFRA_DIR/logs/cron.log 2>&1"
-    { crontab -l 2>/dev/null | grep -vF "$INFRA_DIR/infra backup" | grep -vF "$INFRA_DIR/infra report" || true; echo "$b"; echo "$r"; } | crontab -
-    echo "Đã cài lịch (crontab -l):"; crontab -l | grep -F "$INFRA_DIR/infra" ;;
-  report)   python3 -I "$S/report.py" "$@" ;;
-  backup)   "$S/backup.sh" ;;
+  new|enable|disable|drop|list|info|grant-createrole|revoke-createrole) "$S/project.sh" "$cmd" "$@" ;;
+  names)    "$S/names.sh" ;;
   status)   "$S/status.sh" ;;
-  tunnel)
-    ip="$(hostname -I | awk '{print $1}')"
-    echo "Chạy trên máy local của bạn (giữ cửa sổ mở):"
-    echo
-    echo "  ssh -N \\"
-    for p in 5432 6379 6380 5672 15672 9000 9001; do echo "    -L $p:127.0.0.1:$p \\"; done
-    echo "    $USER@$ip"
-    echo
-    echo "Sau đó kết nối vào localhost:<port> như database chạy ở máy mình." ;;
   ui)
     set -a; source .env; set +a
     cat <<EOF
-(Qua SSH tunnel, mở trên trình duyệt máy local)
+Giao diện web (mở trên trình duyệt):
   RabbitMQ      http://localhost:15672  $RABBITMQ_USER / $RABBITMQ_PASSWORD
   MinIO         http://localhost:9001   $MINIO_ROOT_USER / $MINIO_ROOT_PASSWORD
 
-Kết nối admin cho app local (DBeaver, TablePlus, Redis Insight desktop...):
+Kết nối admin cho app desktop (DBeaver, TablePlus, Redis Insight...):
   Postgres      localhost:5432   $POSTGRES_USER / $POSTGRES_PASSWORD
   Redis         localhost:6379   default / $REDIS_PASSWORD   (hàng đợi)
   Redis cache   localhost:6380   default / $REDIS_PASSWORD   (cache/session)
