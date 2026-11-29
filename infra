@@ -24,6 +24,8 @@ Usage: ./infra <lệnh> [tham số]
   drop <name>           Xoá project (dump DB trước khi xoá)
   list                  Bảng project × service
   info <name>           Service + credentials của project
+  grant-createrole <name>   Cho user postgres của project tạo role con (migrator, app, readonly... do repo tự quyết)
+  revoke-createrole <name>  Thu lại quyền tạo role (role con đã tạo vẫn giữ)
   reprovision [name..]  Dựng lại user/quyền/vhost/bucket từ projects/*.env, giữ mật khẩu cũ (dựng lại server)
   minio-restore <bucket> [đường dẫn Drive]  Khôi phục bucket từ Drive về MinIO
 
@@ -65,7 +67,7 @@ case "$cmd" in
   ps)       docker compose ps ;;
   logs)     docker compose logs -f --tail=100 "$@" ;;
   pull)     docker compose pull && docker compose up -d ;;
-  new|enable|disable|drop|list|info|used|reprovision) "$S/project.sh" "$cmd" "$@" ;;
+  new|enable|disable|drop|list|info|used|reprovision|grant-createrole|revoke-createrole) "$S/project.sh" "$cmd" "$@" ;;
   minio-restore) "$S/minio-sync.sh" restore "$@" ;;
   env)      "$S/project.sh" info "$@" ;;
   site)     "$S/site.sh" add "$@" ;;

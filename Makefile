@@ -17,7 +17,7 @@ NAME := $(firstword $(ARGS))
 
 need-name = @test -n "$(NAME)" || { echo "Thiếu tên project: make $@ <tên>"; exit 1; }
 
-.PHONY: help init up down restart ps logs pull new enable disable drop list info backup status report report-preview tunnel ui site unsite sites reload names reprovision minio-restore recovery-setup recovery-verify restore-all cron
+.PHONY: help init up down restart ps logs pull new enable disable drop list info backup status report report-preview tunnel ui site unsite sites reload names reprovision grant-createrole revoke-createrole minio-restore recovery-setup recovery-verify restore-all cron
 
 help: ## Danh sách lệnh
 	@echo "Dùng: make <lệnh> [tham số]"; echo
@@ -57,6 +57,12 @@ list: ## Bảng project × service
 info: ## Service + credentials: make info <tên>
 	$(need-name)
 	@$(INFRA) info $(NAME)
+grant-createrole: ## Cho user postgres của project tạo role con: make grant-createrole <tên>
+	$(need-name)
+	@$(INFRA) grant-createrole $(NAME)
+revoke-createrole: ## Thu quyền tạo role (role con vẫn giữ): make revoke-createrole <tên>
+	$(need-name)
+	@$(INFRA) revoke-createrole $(NAME)
 
 reprovision: ## Dựng lại tài khoản các service từ projects/*.env: make reprovision [tên...]
 	@$(INFRA) reprovision $(ARGS)

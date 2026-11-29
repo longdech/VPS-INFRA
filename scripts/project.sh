@@ -3,6 +3,8 @@
 #
 #   ./infra new     <name> [--services postgres,redis,...] [--redis-full]
 #   ./infra enable  <name> [service...] [--redis-full]     # không truyền service -> hiện menu chọn
+#   ./infra grant-createrole  <name>   # cho user postgres của project tạo role con (repo tự quyết role gì)
+#   ./infra revoke-createrole <name>   # thu lại quyền đó (role con đã tạo vẫn giữ)
 #   ./infra disable <name> <service...> [--yes]
 #   ./infra drop    <name> [--yes]
 #   ./infra info    <name>
@@ -126,6 +128,17 @@ DB_PASSWORD=$pass
 EOF
 }
 
+# Role con do user của project tạo ra (Postgres >= 16 tự cấp ADMIN OPTION cho người tạo).
+# Bỏ qua role trùng tên một project khác — không bao giờ đụng tới tài khoản của project khác.
+pg_subroles() {
+  local name="$1" r
+  psql_admin -c "SELECT r.rolname FROM pg_auth_members m
+                   JOIN pg_roles r ON r.oid = m.roleid JOIN pg_roles p ON p.oid = m.member
+                  WHERE p.rolname = '$name' AND m.admin_option AND NOT r.rolsuper ORDER BY 1" |
+  while read -r r; do [[ -n "$r" && ! -f "$(env_file "$r")" ]] && echo "$r"; done
+  return 0
+}
+
 drop_postgres() {
   local name="$1"
   mkdir -p "$BACKUP_DIR/dropped"
@@ -137,7 +150,13 @@ drop_postgres() {
   else
     rm -f "$f"; warn "postgres: không dump được (DB có thể không tồn tại)"
   fi
-  psql_admin -c "DROP DATABASE IF EXISTS \"$name\" WITH (FORCE);" -c "DROP ROLE IF EXISTS \"$name\";" >/dev/null
+  local subs r; subs="$(pg_subroles "$name")"
+  psql_admin -c "DROP DATABASE IF EXISTS \"$name\" WITH (FORCE);" >/dev/null
+  for r in $subs; do   # role con chỉ có quyền trong database vừa xoá -> xoá được ngay
+    psql_admin -c "DROP ROLE IF EXISTS \"$r\";" >/dev/null 2>&1 && ok "postgres: đã xoá role con '$r'" \
+      || warn "postgres: không xoá được role con '$r' (còn quyền/đối tượng ở database khác?) — xoá tay"
+  done
+  psql_admin -c "DROP ROLE IF EXISTS \"$name\";" >/dev/null
   ok "postgres: đã xoá"
 }
 
@@ -258,12 +277,16 @@ drop_minio() {
 env_get() { grep -m1 "^$2=" "$(env_file "$1")" | cut -d= -f2-; }
 
 reprov_postgres() {
-  local name="$1" pass; pass="$(env_get "$name" DB_PASSWORD)"; [[ -n "$pass" ]] || { warn "postgres: thiếu DB_PASSWORD"; return 1; }
+  local name="$1" pass attr=NOCREATEROLE; pass="$(env_get "$name" DB_PASSWORD)"; [[ -n "$pass" ]] || { warn "postgres: thiếu DB_PASSWORD"; return 1; }
+  [[ "$(env_get "$name" DB_CREATEROLE)" == true ]] && attr=CREATEROLE
   if [[ -n "$(psql_admin -c "SELECT 1 FROM pg_roles WHERE rolname='$name'")" ]]; then
-    psql_admin -c "ALTER ROLE \"$name\" LOGIN PASSWORD '$pass';" >/dev/null
+    psql_admin -c "ALTER ROLE \"$name\" LOGIN $attr PASSWORD '$pass';" >/dev/null
   else
-    psql_admin -c "CREATE ROLE \"$name\" LOGIN PASSWORD '$pass';" >/dev/null
+    psql_admin -c "CREATE ROLE \"$name\" LOGIN $attr PASSWORD '$pass';" >/dev/null
   fi
+  [[ "$attr" == CREATEROLE ]] && psql_admin -c "ALTER ROLE \"$name\" SET createrole_self_grant = 'set, inherit';" >/dev/null
+  # Role con (migrator, app, readonly...) không có mật khẩu trong projects/*.env -> lấy từ bản dump roles trên Drive
+  [[ "$attr" == CREATEROLE ]] && ok "postgres: '$name' có CREATEROLE — role con: $(pg_subroles "$name" | xargs | sed 's/^$/(chưa có — khôi phục bản dump roles trước nếu cần)/')"
   if [[ -z "$(psql_admin -c "SELECT 1 FROM pg_database WHERE datname='$name'")" ]]; then
     psql_admin -c "CREATE DATABASE \"$name\" OWNER \"$name\";" -c "REVOKE ALL ON DATABASE \"$name\" FROM PUBLIC;" >/dev/null
     dc exec -T postgres psql -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" -d "$name" -q \
@@ -458,6 +481,32 @@ cmd_drop() {
   ok "Đã xoá project '$name'"
 }
 
+# Cấp / thu quyền CREATEROLE cho user postgres của project. Repo tự tạo role con nó cần (migrator, app, readonly...).
+# Postgres >= 16: user chỉ sửa/xoá/grant được role do chính nó tạo, không tạo được superuser, không cấp được pg_* .
+# createrole_self_grant: người tạo tự là thành viên (SET, INHERIT) của role con -> ALTER DEFAULT PRIVILEGES FOR ROLE ... chạy được.
+cmd_createrole() {
+  local action="$1" name="${2:-}" f subs
+  require_project "$name"
+  has_service "$name" postgres || die "Project '$name' chưa bật postgres"
+  f="$(env_file "$name")"
+  if [[ "$action" == grant ]]; then
+    psql_admin -c "ALTER ROLE \"$name\" CREATEROLE;" -c "ALTER ROLE \"$name\" SET createrole_self_grant = 'set, inherit';" >/dev/null
+  else
+    psql_admin -c "ALTER ROLE \"$name\" NOCREATEROLE;" -c "ALTER ROLE \"$name\" RESET createrole_self_grant;" >/dev/null
+  fi
+  local val; [[ "$action" == grant ]] && val=true || val=false
+  if grep -q '^DB_CREATEROLE=' "$f"; then sed -i "s/^DB_CREATEROLE=.*/DB_CREATEROLE=$val/" "$f"
+  else sed -i "s/^DB_PASSWORD=.*/&\nDB_CREATEROLE=$val/" "$f"; fi   # reprovision đọc dòng này
+  subs="$(pg_subroles "$name" | xargs)"
+  if [[ "$action" == grant ]]; then
+    ok "postgres: '$name' được tạo role con${subs:+ (đang có: $subs)}"
+    echo "   Đặt tên role con bắt đầu bằng '${name}_' để không trùng tên project khác."
+    echo "   Mật khẩu role con không lưu trong projects/$name.env — giữ trong .env của repo; backup roles hằng đêm có lưu."
+  else
+    ok "postgres: đã thu CREATEROLE của '$name'${subs:+ — role con vẫn giữ, vẫn đăng nhập được: $subs}"
+  fi
+}
+
 cmd_list() {
   local f found=false
   printf '%-24s' "PROJECT"; for s in "${ALL_SERVICES[@]}"; do printf '%-10s' "$s"; done; echo
@@ -485,6 +534,8 @@ case "$sub" in
   list) cmd_list ;;
   info) cmd_info "$@" ;;
   reprovision) cmd_reprovision "$@" ;;
+  grant-createrole)  cmd_createrole grant "$@" ;;
+  revoke-createrole) cmd_createrole revoke "$@" ;;
   used)  # service đang được ít nhất 1 project dùng (cho backup/report)
     for f in "$PROJECTS_DIR"/*.env; do [[ -f "$f" ]] && grep -m1 '^INFRA_SERVICES=' "$f" | cut -d= -f2 | tr ',' '\n'; done | sort -u | grep -v '^$' || true ;;
   *) die "Lệnh không hợp lệ: $sub" ;;

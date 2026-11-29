@@ -98,6 +98,8 @@ Chạy trong thư mục repo bằng `make <lệnh>`, hoặc ở bất kỳ đâu
 | `make drop shop` | `infra drop shop` | Xoá project |
 | `make list` | `infra list` | Bảng project × service |
 | `make info shop` | `infra info shop` | Service + credentials của project |
+| `make grant-createrole shop` | `infra grant-createrole shop` | Cho user postgres của project tạo role con (migrator, app, readonly…) |
+| `make revoke-createrole shop` | `infra revoke-createrole shop` | Thu quyền tạo role (role con đã tạo vẫn giữ) |
 | `make restore-all from=vps2` | `infra restore-all --from vps2` | Dựng lại toàn bộ từ Drive (server mới) |
 | `make recovery-setup` | `infra recovery-setup` | Đặt mật khẩu khôi phục cho backup cấu hình (một lần) |
 | `make recovery-verify` | `infra recovery-verify` | Thử giải mã bản cấu hình mới nhất (hỏi mật khẩu) |
@@ -202,6 +204,48 @@ make disable shop rabbitmq  # hỏi xác nhận; postgres được dump vào bac
 `enable` chỉ tạo tài nguyên cho service mới, **giữ nguyên credentials cũ**, và in ra các biến mới để
 copy sang `.env` của repo. Backup và mail báo cáo tự động theo `INFRA_SERVICES` — service không có
 project nào dùng thì không backup, không báo cáo chi tiết.
+
+### Postgres: cho repo tự tạo role (migrator, app, readonly…)
+
+Mặc định user `shop` là owner của database `shop`, dùng cho mọi việc. Repo cần tách role (migrator chạy migration,
+app chỉ đọc/ghi dữ liệu, readonly chỉ SELECT cho agent hoặc báo cáo…) thì cấp quyền tạo role cho user `shop`:
+
+```bash
+make grant-createrole shop     # ALTER ROLE shop CREATEROLE, ghi DB_CREATEROLE=true vào projects/shop.env
+make revoke-createrole shop    # thu lại quyền; role con đã tạo vẫn đăng nhập được
+```
+
+Infra không can thiệp role con: repo tạo role nào, quyền gì là việc của repo. Postgres 17 giới hạn quyền này:
+user `shop` chỉ sửa/xoá/grant được role do chính nó tạo, không tạo được superuser, không cấp được `pg_read_all_data`…,
+không đụng được role của project khác. Role con không kết nối được database khác (đã `REVOKE CONNECT … FROM PUBLIC`).
+
+- **Đặt tên role con bắt đầu bằng `shop_`**, để không chiếm mất tên của một project tạo sau này.
+- **Mật khẩu role con** không nằm trong `projects/shop.env`: repo tự giữ. Bản dump roles hằng đêm lên Drive có lưu,
+  nên `make restore-all` khôi phục được role con.
+- `make drop shop` / `make disable shop postgres` xoá luôn các role con do `shop` tạo.
+
+Ví dụ (chạy bằng user `shop`, trong database `shop`). Đã test trên server này:
+
+```sql
+CREATE ROLE shop_migrator LOGIN PASSWORD '...';
+CREATE ROLE shop_app      LOGIN PASSWORD '...';
+CREATE ROLE shop_readonly LOGIN PASSWORD '...';
+GRANT CONNECT ON DATABASE shop TO shop_migrator, shop_app, shop_readonly;
+
+CREATE SCHEMA billing AUTHORIZATION shop_migrator;         -- schema do migrator sở hữu
+GRANT USAGE ON SCHEMA billing TO shop_app, shop_readonly;
+-- bảng migrator tạo sau này tự có quyền cho app / readonly
+ALTER DEFAULT PRIVILEGES FOR ROLE shop_migrator IN SCHEMA billing
+  GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO shop_app;
+ALTER DEFAULT PRIVILEGES FOR ROLE shop_migrator IN SCHEMA billing
+  GRANT USAGE, SELECT ON SEQUENCES TO shop_app;
+ALTER DEFAULT PRIVILEGES FOR ROLE shop_migrator IN SCHEMA billing
+  GRANT SELECT ON TABLES TO shop_readonly;
+ALTER ROLE shop_readonly SET default_transaction_read_only = on;   -- chặn ghi kể cả khi lỡ grant thừa
+```
+
+`ALTER DEFAULT PRIVILEGES FOR ROLE shop_migrator` chạy được vì `grant-createrole` đặt
+`createrole_self_grant = 'set, inherit'` cho `shop`, nên `shop` tự là thành viên của role do nó tạo.
 
 ### Đưa repo lên chạy
 
@@ -559,7 +603,7 @@ infra/
 │   └── caddy/sites/*.caddy   # mỗi domain một file (make site)
 ├── scripts/
 │   ├── lib.sh                # hàm dùng chung
-│   ├── project.sh            # new / enable / disable / drop / list / info + menu chọn
+│   ├── project.sh            # new / enable / disable / drop / list / info / grant-createrole + menu chọn
 │   ├── site.sh               # site / unsite / sites / reload / names
 │   ├── backup.sh             # backup → Google Drive
 │   ├── dropped.sh            # đưa bản dump trước khi xoá DB lên Drive
