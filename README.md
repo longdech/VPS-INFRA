@@ -55,6 +55,7 @@ Từ PowerShell / cmd dùng `.\infra.cmd` thay cho `./infra` (ví dụ `.\infra.
 | `./infra info shop` | Service + credentials của project |
 | `./infra grant-createrole shop` / `revoke-createrole shop` | Cho / thu quyền tạo role con của user Postgres |
 | `./infra reprovision` | Dựng lại tài khoản các service từ `projects/*.env`, giữ mật khẩu (sau khi lỡ xoá volume) |
+| `./infra names` | Kiểm tra tên container trùng trong network `infra` (app nối nhầm Postgres/Redis) |
 
 ## 3. Tạo project và kết nối app
 

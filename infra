@@ -30,6 +30,7 @@ Usage: ./infra <lệnh> [tham số]        (PowerShell/cmd: .\infra.cmd <lệnh>
   grant-createrole <name>   Cho user postgres của project tạo role con (migrator, app, readonly...)
   revoke-createrole <name>  Thu lại quyền tạo role (role con đã tạo vẫn giữ)
   reprovision [name..]  Dựng lại user/quyền/vhost/bucket từ projects/*.env, giữ mật khẩu cũ (sau khi lỡ xoá volume)
+  names                 Kiểm tra tên container trùng trong network infra
 EOF
 }
 
@@ -54,6 +55,7 @@ case "$cmd" in
   status)   "$S/status.sh" ;;
   new|enable|disable|drop|list|info|reprovision|grant-createrole|revoke-createrole) "$S/project.sh" "$cmd" "$@" ;;
   env)      "$S/project.sh" info "$@" ;;
+  names)    "$S/names.sh" ;;
   ui)
     [[ -f .env ]] || { echo "Chưa có .env — chạy: ./infra init"; exit 1; }
     set -a; source .env; set +a
