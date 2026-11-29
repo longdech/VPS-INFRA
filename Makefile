@@ -16,7 +16,7 @@ NAME := $(firstword $(ARGS))
 
 need-name = @test -n "$(NAME)" || { echo "Thiếu tên project: make $@ <tên>"; exit 1; }
 
-.PHONY: help init up down restart ps logs pull new enable disable drop list info grant-createrole revoke-createrole names status ui
+.PHONY: help init up down restart ps logs pull new enable disable drop list info grant-createrole revoke-createrole reprovision names status ui
 
 help: ## Danh sách lệnh
 	@echo "Dùng: make <lệnh> [tham số]"; echo
@@ -45,10 +45,10 @@ new: ## Tạo project: make new <tên> [services=postgres,redis] [redis_full=1]
 enable: ## Bật thêm service: make enable <tên> [service...]
 	$(need-name)
 	@$(INFRA) enable $(ARGS) $(if $(redis_full),--redis-full)
-disable: ## Tắt service (xoá dữ liệu): make disable <tên> <service...>
+disable: ## Tắt service (nén postgres/minio vào backups/dropped/ trước): make disable <tên> <service...>
 	$(need-name)
 	@$(INFRA) disable $(ARGS)
-drop: ## Xoá project (xoá dữ liệu): make drop <tên>
+drop: ## Xoá project (nén dữ liệu vào backups/dropped/ trước): make drop <tên>
 	$(need-name)
 	@$(INFRA) drop $(NAME)
 list: ## Bảng project × service
@@ -62,6 +62,8 @@ grant-createrole: ## Cho user postgres của project tạo role con: make grant-
 revoke-createrole: ## Thu quyền tạo role (role con vẫn giữ): make revoke-createrole <tên>
 	$(need-name)
 	@$(INFRA) revoke-createrole $(NAME)
+reprovision: ## Dựng lại tài khoản từ projects/*.env (sau khi lỡ xoá volume): make reprovision [tên...]
+	@$(INFRA) reprovision $(ARGS)
 names: ## Kiểm tra tên container trùng trong network infra
 	@$(INFRA) names
 

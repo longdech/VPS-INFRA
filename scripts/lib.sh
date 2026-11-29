@@ -4,6 +4,7 @@ set -euo pipefail
 
 INFRA_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 PROJECTS_DIR="$INFRA_DIR/projects"
+BACKUP_DIR="$INFRA_DIR/backups"
 cd "$INFRA_DIR"
 
 if [[ ! -f "$INFRA_DIR/.env" ]]; then

@@ -1,3 +1,5 @@
 .env
 projects/*.env
+backups/*
+!backups/.gitkeep
 !projects/.gitkeep

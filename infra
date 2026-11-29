@@ -25,12 +25,13 @@ Usage: ./infra <lệnh> [tham số]
   new <name>            Tạo project — hiện menu tick chọn service
       [--services postgres,redis,rabbitmq,minio] [--redis-full]
   enable <name> [svc..] Bật thêm service cho project (không truyền svc -> menu)
-  disable <name> <svc..> Tắt service (XOÁ dữ liệu service đó, không có backup)
-  drop <name>           Xoá project (XOÁ dữ liệu, không có backup)
+  disable <name> <svc..> Tắt service (xoá dữ liệu service đó; postgres/minio được nén vào backups/dropped/ trước)
+  drop <name>           Xoá project (nén dữ liệu vào backups/dropped/ trước khi xoá)
   list                  Bảng project × service
   info <name>           Service + credentials của project
   grant-createrole <name>   Cho user postgres của project tạo role con (migrator, app, readonly...)
   revoke-createrole <name>  Thu lại quyền tạo role (role con đã tạo vẫn giữ)
+  reprovision [name..]  Dựng lại user/quyền/vhost/bucket từ projects/*.env, giữ mật khẩu cũ (sau khi lỡ xoá volume)
   names                 Kiểm tra tên container trùng trong network infra
 
   status                Tình trạng hạ tầng (text)
@@ -57,7 +58,7 @@ case "$cmd" in
   ps)       docker compose ps ;;
   logs)     docker compose logs -f --tail=100 "$@" ;;
   pull)     docker compose pull && docker compose up -d ;;
-  new|enable|disable|drop|list|info|grant-createrole|revoke-createrole) "$S/project.sh" "$cmd" "$@" ;;
+  new|enable|disable|drop|list|info|reprovision|grant-createrole|revoke-createrole) "$S/project.sh" "$cmd" "$@" ;;
   names)    "$S/names.sh" ;;
   status)   "$S/status.sh" ;;
   ui)

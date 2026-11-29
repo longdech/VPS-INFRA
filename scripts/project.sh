@@ -11,7 +11,7 @@
 #   ./infra list
 #
 # Credentials: projects/<name>.env — mỗi service một khối "# >>> svc ... # <<< svc".
-# Dòng INFRA_SERVICES=... trong file là nguồn sự thật về service project đang dùng
+# Dòng INFRA_SERVICES=... trong file là nguồn sự thật về service project đang dùng.
 source "$(dirname "$0")/lib.sh"
 
 ALL_SERVICES=(postgres redis rabbitmq minio)
@@ -48,7 +48,7 @@ append_block() {  # append_block <name> <svc> <nội dung>
   printf '\n# >>> %s\n%s\n# <<< %s\n' "$2" "$3" "$2" >> "$(env_file "$1")"
 }
 
-remove_block() {   # xoá khối service rồi gộp các dòng trống liên tiếp (cat -s)
+remove_block() {   # xoá khối service rồi gộp các dòng trống liên tiếp (cat -s; BSD sed không chạy được N/D như GNU)
   local f; f="$(env_file "$1")"
   sed_i "/^# >>> $2\$/,/^# <<< $2\$/d" "$f"
   local t; t="$(cat -s "$f")"; printf '%s\n' "$t" > "$f"
@@ -144,6 +144,14 @@ pg_subroles() {
 
 drop_postgres() {
   local name="$1"
+  mkdir -p "$BACKUP_DIR/dropped"
+  local f="$BACKUP_DIR/dropped/${name}_$(date +%Y%m%d_%H%M%S).sql.gz"
+  ( umask 077; : > "$f" )                                  # dump chứa dữ liệu thật -> chỉ owner đọc được
+  if dc exec -T postgres pg_dump -U "$POSTGRES_USER" -d "$name" 2>/dev/null | gzip > "$f" && gzip -dc "$f" | tail -n 5 | grep -q "dump complete"; then
+    ok "postgres: đã dump trước khi xoá -> backups/dropped/$(basename "$f")"
+  else
+    rm -f "$f"; warn "postgres: không dump được (DB có thể không tồn tại)"
+  fi
   local subs r; subs="$(pg_subroles "$name")"
   psql_admin -c "DROP DATABASE IF EXISTS \"$name\" WITH (FORCE);" >/dev/null
   for r in $subs; do   # role con chỉ có quyền trong database vừa xoá -> xoá được ngay
@@ -233,12 +241,107 @@ S3_FORCE_PATH_STYLE=true
 EOF
 }
 
+# Chụp bucket trước khi xoá: nén ra backups/dropped/<bucket>_minio_<ngày>.tar.gz. Chụp lỗi -> KHÔNG xoá.
+# Image minio không có tar -> mirror ra thư mục trong container rồi docker cp | gzip.
+snapshot_minio() {
+  local bucket="$1" tmpd="/tmp/mirror-$bucket" f
+  mkdir -p "$BACKUP_DIR/dropped"; f="$BACKUP_DIR/dropped/${bucket}_minio_$(date +%Y%m%d_%H%M%S).tar.gz"
+  ( umask 077; : > "$f" )
+  if dc exec -T minio sh -c "rm -rf $tmpd && mkdir -p $tmpd" \
+     && mc_admin mirror --quiet --overwrite "local/$bucket" "$tmpd" >/dev/null \
+     && docker cp "infra-minio:$tmpd/." - | gzip > "$f" && gzip -t "$f"; then
+    dc exec -T minio rm -rf "$tmpd"
+    ok "minio: đã nén bucket -> backups/dropped/$(basename "$f")"
+    return 0
+  fi
+  dc exec -T minio rm -rf "$tmpd"; rm -f "$f"; return 1
+}
+
 drop_minio() {
   local name="$1" bucket; bucket="$(bucket_of "$1")"
+  if mc_admin ls "local/$bucket" >/dev/null 2>&1; then
+    snapshot_minio "$bucket" || die "minio: không nén được bucket '$bucket' — CHƯA xoá."
+  fi
   mc_admin rb --force "local/$bucket" >/dev/null 2>&1 || true
   mc_admin admin user remove local "$name" >/dev/null 2>&1 || true
   mc_admin admin policy remove local "$name-rw" >/dev/null 2>&1 || true
   ok "minio: đã xoá bucket '$bucket' + access key"
+}
+
+# ======================================================= Reprovision
+# Dựng lại tài khoản (user, quyền, vhost, bucket) của project từ projects/<tên>.env, GIỮ NGUYÊN mật khẩu cũ.
+# Dùng khi dựng lại server hoặc lỡ mất volume: app không phải sửa .env. Chạy lại nhiều lần không sao.
+env_get() { grep -m1 "^$2=" "$(env_file "$1")" | cut -d= -f2-; }
+
+reprov_postgres() {
+  local name="$1" pass attr=NOCREATEROLE; pass="$(env_get "$name" DB_PASSWORD)"; [[ -n "$pass" ]] || { warn "postgres: thiếu DB_PASSWORD"; return 1; }
+  [[ "$(env_get "$name" DB_CREATEROLE)" == true ]] && attr=CREATEROLE
+  if [[ -n "$(psql_admin -c "SELECT 1 FROM pg_roles WHERE rolname='$name'")" ]]; then
+    psql_admin -c "ALTER ROLE \"$name\" LOGIN $attr PASSWORD '$pass';" >/dev/null
+  else
+    psql_admin -c "CREATE ROLE \"$name\" LOGIN $attr PASSWORD '$pass';" >/dev/null
+  fi
+  [[ "$attr" == CREATEROLE ]] && psql_admin -c "ALTER ROLE \"$name\" SET createrole_self_grant = 'set, inherit';" >/dev/null
+  # Role con (migrator, app, readonly...) không có mật khẩu trong projects/*.env -> repo tự tạo lại
+  [[ "$attr" == CREATEROLE ]] && ok "postgres: '$name' có CREATEROLE — role con: $(pg_subroles "$name" | xargs | sed 's/^$/(chưa có)/')"
+  if [[ -z "$(psql_admin -c "SELECT 1 FROM pg_database WHERE datname='$name'")" ]]; then
+    psql_admin -c "CREATE DATABASE \"$name\" OWNER \"$name\";" -c "REVOKE ALL ON DATABASE \"$name\" FROM PUBLIC;" >/dev/null
+    dc exec -T postgres psql -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" -d "$name" -q \
+      -c "ALTER SCHEMA public OWNER TO \"$name\"; REVOKE ALL ON SCHEMA public FROM PUBLIC;" >/dev/null
+    ok "postgres: user + database '$name' (database TRỐNG)"
+  else
+    ok "postgres: user '$name' (database đã có)"
+  fi
+}
+
+reprov_redis() {
+  local name="$1" pass prefix keys chans
+  pass="$(env_get "$name" REDIS_PASSWORD)"; [[ -n "$pass" ]] || { warn "redis: thiếu REDIS_PASSWORD"; return 1; }
+  prefix="$(env_get "$name" REDIS_PREFIX)"
+  if [[ -z "$prefix" ]]; then keys="~*"; chans="&*"; else keys="~$name:*"; chans="&$name:*"; fi
+  redis_both ACL SETUSER "$name" reset on ">$pass" "$keys" "$chans" +@all -@admin -@dangerous +info >/dev/null
+  redis_both ACL SAVE >/dev/null
+  ok "redis: user '$name' trên redis + redis-cache (keys $keys)"
+}
+
+reprov_rabbitmq() {
+  local name="$1" pass; pass="$(env_get "$name" RABBITMQ_PASSWORD)"; [[ -n "$pass" ]] || { warn "rabbitmq: thiếu RABBITMQ_PASSWORD"; return 1; }
+  rmq add_vhost "$name" >/dev/null 2>&1 || true
+  if rmq list_users | awk '{print $1}' | grep -qx "$name"; then
+    printf '%s' "$pass" | rmq change_password "$name" --stdin >/dev/null 2>&1 || rmq change_password "$name" "$pass" >/dev/null
+  else
+    rmq add_user "$name" "$pass" >/dev/null
+  fi
+  rmq set_permissions -p "$name" "$name" ".*" ".*" ".*" >/dev/null
+  ok "rabbitmq: vhost + user '$name'"
+}
+
+reprov_minio() {
+  local name="$1" bucket secret
+  bucket="$(env_get "$name" S3_BUCKET)"; secret="$(env_get "$name" S3_SECRET_KEY)"
+  [[ -n "$bucket" && -n "$secret" ]] || { warn "minio: thiếu S3_BUCKET/S3_SECRET_KEY"; return 1; }
+  printf '{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["s3:*"],"Resource":["arn:aws:s3:::%s","arn:aws:s3:::%s/*"]}]}' \
+    "$bucket" "$bucket" | dc exec -T minio sh -c "cat > /tmp/policy-$name.json"
+  mc_admin mb --ignore-existing "local/$bucket" >/dev/null
+  mc_admin admin user add local "$name" "$secret" >/dev/null
+  mc_admin admin policy create local "$name-rw" "/tmp/policy-$name.json" >/dev/null
+  mc_admin admin policy attach local "$name-rw" --user "$name" >/dev/null 2>&1 || true   # đã gắn rồi thì báo lỗi, bỏ qua
+  dc exec -T minio rm -f "/tmp/policy-$name.json"
+  ok "minio: bucket '$bucket' + access key '$name'"
+}
+
+cmd_reprovision() {
+  local names=("$@") f n s fail=0
+  if ((${#names[@]} == 0)); then
+    for f in "$PROJECTS_DIR"/*.env; do [[ -f "$f" ]] && names+=("$(basename "$f" .env)"); done
+  fi
+  ((${#names[@]})) || { echo "(chưa có project nào trong projects/)"; return 0; }
+  for n in "${names[@]}"; do
+    require_project "$n"
+    log "$n: $(project_services "$n")"
+    for s in $(project_services "$n"); do "reprov_$s" "$n" || fail=1; done
+  done
+  ((fail == 0)) || die "Có service dựng lại lỗi — xem cảnh báo ở trên"
 }
 
 # ======================================================= Lệnh
@@ -292,7 +395,7 @@ cmd_new() {
 # ===== Infra credentials cho project: $name =====
 # Tạo lúc $(date '+%Y-%m-%d %H:%M:%S'). Copy các dòng cần thiết vào .env của repo.
 # Host bên dưới là tên service trong Docker network "infra".
-# Kết nối từ máy local qua SSH tunnel: thay host bằng localhost (port giữ nguyên).
+# App chạy thẳng trên macOS (không trong Docker): host = localhost; riêng redis-cache dùng port 6380.
 # Bật thêm service: ./infra enable $name   ·   Tắt: ./infra disable $name <service>
 INFRA_PROJECT=$name
 INFRA_SERVICES=
@@ -350,7 +453,7 @@ cmd_disable() {
   current="$(project_services "$name")"
   for s in "${services[@]}"; do [[ " $current " == *" $s "* ]] || die "Project '$name' chưa bật $s"; done
   if ! $yes; then
-    warn "Sẽ XOÁ dữ liệu của '$name' trên: ${services[*]} (không có backup — xoá là mất)."
+    warn "Sẽ XOÁ dữ liệu của '$name' trên: ${services[*]} (postgres và minio được nén vào backups/dropped/ trước khi xoá; redis/rabbitmq thì không)."
     read -rp "Gõ lại tên project để xác nhận: " c; [[ "$c" == "$name" ]] || die "Huỷ."
   fi
   for s in "${services[@]}"; do
@@ -392,7 +495,7 @@ cmd_createrole() {
   if grep -q '^DB_CREATEROLE=' "$f"; then sed_i "s/^DB_CREATEROLE=.*/DB_CREATEROLE=$val/" "$f"
   else sed_i "/^DB_PASSWORD=/a\\
 DB_CREATEROLE=$val
-" "$f"; fi   # BSD sed không hiểu \n trong phần thay thế -> dùng a\
+" "$f"; fi   # reprovision đọc dòng này (BSD sed không hiểu \n trong phần thay thế)
   subs="$(pg_subroles "$name" | xargs)"
   if [[ "$action" == grant ]]; then
     ok "postgres: '$name' được tạo role con${subs:+ (đang có: $subs)}"
@@ -429,6 +532,7 @@ case "$sub" in
   drop) cmd_drop "$@" ;;
   list) cmd_list ;;
   info) cmd_info "$@" ;;
+  reprovision) cmd_reprovision "$@" ;;
   grant-createrole)  cmd_createrole grant "$@" ;;
   revoke-createrole) cmd_createrole revoke "$@" ;;
   *) die "Lệnh không hợp lệ: $sub" ;;

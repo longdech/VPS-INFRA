@@ -2,7 +2,7 @@
 
 Bộ **PostgreSQL · Redis · RabbitMQ · MinIO** chạy bằng Docker Desktop, dùng chung cho nhiều repo app khi dev.
 Mỗi repo chỉ cần **gắn vào Docker network `infra`** và **đọc URL kết nối từ `.env`**, không tự dựng database.
-Chỉ dùng để dev: không reverse proxy, không backup. Xoá project là mất dữ liệu.
+Chỉ dùng để dev: không reverse proxy, không backup định kỳ. `drop` / `disable` nén dữ liệu vào `backups/dropped/` trước khi xoá.
 
 ```
 ┌──────────────────────── MacBook (Docker Desktop) ───────────────────────┐
@@ -57,11 +57,12 @@ Chạy trong thư mục repo bằng `make <lệnh>`, hoặc ở bất kỳ đâu
 | **`make new shop`** | **Tạo project — menu tick chọn service** |
 | `make new shop services=postgres,redis` | Tạo project không cần menu |
 | `make enable shop` / `make enable shop minio` | Bật thêm service (menu / chỉ định) |
-| `make disable shop minio` | Tắt service, **xoá dữ liệu** service đó |
-| `make drop shop` | Xoá project, **xoá dữ liệu** |
+| `make disable shop minio` | Tắt service, xoá dữ liệu service đó (nén vào `backups/dropped/` trước) |
+| `make drop shop` | Xoá project (nén dữ liệu vào `backups/dropped/` trước) |
 | `make list` | Bảng project × service |
 | `make info shop` | Service + credentials của project |
 | `make grant-createrole shop` / `revoke-createrole shop` | Cho / thu quyền tạo role con của user postgres |
+| `make reprovision` | Dựng lại tài khoản các service từ `projects/*.env`, giữ mật khẩu (sau khi lỡ xoá volume) |
 | `make names` | Kiểm tra tên container trùng trong network `infra` |
 | `make status` | Tình trạng hạ tầng dạng text |
 | `make ui` | Địa chỉ + tài khoản admin |
@@ -143,11 +144,11 @@ dùng connection `default`. App chỉ dùng `REDIS_URL` vẫn chạy, nhưng cac
 ```bash
 make enable shop            # menu — service đã bật hiện "(đã bật)" và bị khoá
 make enable shop rabbitmq   # hoặc chỉ định luôn
-make disable shop rabbitmq  # hỏi xác nhận, xoá dữ liệu service đó
+make disable shop rabbitmq  # hỏi xác nhận; postgres/minio được nén vào backups/dropped/ trước khi xoá
 ```
 
 `enable` chỉ tạo tài nguyên cho service mới, **giữ nguyên credentials cũ**, và in ra các biến mới để
-copy sang `.env` của repo. `disable` / `drop` **xoá luôn dữ liệu**.
+copy sang `.env` của repo. `drop` / `disable` nén dữ liệu Postgres và MinIO vào `backups/dropped/` trước khi xoá (Redis, RabbitMQ xoá luôn).
 
 ### Postgres: cho repo tự tạo role (migrator, app, readonly…)
 
@@ -261,7 +262,8 @@ Sinh bằng `make init` từ `.env.example`. File có quyền `600` và nằm tr
 | `MINIO_ROOT_USER` / `_PASSWORD` | `admin` / random | Root MinIO |
 
 Mật khẩu admin Postgres / RabbitMQ chỉ được đặt **khi khởi tạo volume lần đầu**. Tạo lại `.env` sau khi đã có
-volume thì phải xoá volume (mất dữ liệu): `docker compose down -v` rồi `make up`.
+volume thì phải xoá volume (mất dữ liệu): `docker compose down -v` rồi `make up`, sau đó `make reprovision` để tạo lại
+tài khoản các project với mật khẩu cũ trong `projects/*.env`.
 
 ---
 
@@ -285,7 +287,8 @@ VPS-INFRA/
 │   └── status.sh             # tình trạng dạng text
 ├── examples/
 │   └── docker-compose.app.yml
-└── projects/                 # <tên>.env — credentials từng project (không commit)
+├── projects/                 # <tên>.env — credentials từng project (không commit)
+└── backups/dropped/          # bản nén dữ liệu trước khi drop/disable (không commit)
 ```
 
 Dữ liệu nằm trong Docker volume `infra_postgres_data`, `infra_redis_data`, `infra_redis_cache_data`,
