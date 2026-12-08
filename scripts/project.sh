@@ -28,6 +28,36 @@ bucket_of() { echo "${1//_/-}"; }
 
 is_service() { [[ " ${ALL_SERVICES[*]} " == *" $1 "* ]]; }
 
+containers_of() {  # service của project -> các container compose cần chạy
+  local s; for s in "$@"; do echo "$s"; [[ "$s" == redis ]] && echo redis-cache; done
+}
+
+# ======================================================= Dọn dẹp khi tạo service lỗi giữa chừng
+# create_<svc> đặt _ROLLBACK (lệnh xoá phần vừa tạo) ngay sau khi kiểm tra xong, trước khi tạo gì.
+# Nếu script thoát khi đang tạo (lỗi, Ctrl-C) -> chạy _ROLLBACK, và với `new`: xoá file .env nếu chưa bật được service nào.
+_ENABLING="" _ENABLE_PROJECT="" _ROLLBACK="" _ENABLE_TMP="" _NEW_PROJECT=""
+_on_exit() {
+  local rc=$?
+  [[ -n "$_ENABLE_TMP" ]] && rm -f "$_ENABLE_TMP"
+  if [[ -n "$_ENABLING" ]]; then
+    warn "Tạo $_ENABLING cho '$_ENABLE_PROJECT' thất bại (xem lỗi ở trên)."
+    if [[ -n "$_ROLLBACK" ]]; then
+      (set +e; eval "$_ROLLBACK") >/dev/null 2>&1 </dev/null   # từng bước có thể lỗi vì chưa kịp tạo — bỏ qua
+      warn "Đã dọn phần $_ENABLING tạo dở."
+    fi
+    if [[ -n "$_NEW_PROJECT" && -z "$(project_services "$_NEW_PROJECT")" ]]; then
+      rm -f "$(env_file "$_NEW_PROJECT")"
+      warn "Đã huỷ project '$_NEW_PROJECT' (chưa bật được service nào). Sửa lỗi rồi chạy lại: make new $_NEW_PROJECT"
+    else
+      warn "Service đã bật vẫn giữ ($(project_services "$_ENABLE_PROJECT")). Bật tiếp: make enable $_ENABLE_PROJECT"
+    fi
+  fi
+  exit "$rc"
+}
+trap _on_exit EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
 project_services() {  # in danh sách service (cách nhau bằng dấu cách)
   local f; f="$(env_file "$1")"
   [[ -f "$f" ]] || return 0
@@ -111,8 +141,10 @@ choose_services() {
 # Mỗi hàm create in ra khối biến môi trường (stdout), log ra stderr.
 
 create_postgres() {
-  local name="$1" pass; pass="$(gen_secret)"
-  [[ -n "$(psql_admin -c "SELECT 1 FROM pg_roles WHERE rolname='$name'")" ]] && die "Role '$name' đã có trong Postgres"
+  local name="$1" pass exists; pass="$(gen_secret)"
+  exists="$(psql_admin -c "SELECT 'role' FROM pg_roles WHERE rolname='$name' UNION ALL SELECT 'database' FROM pg_database WHERE datname='$name'")"
+  [[ -z "$exists" ]] || die "Postgres đã có $(echo $exists | sed 's/ / + /') tên '$name' (sót từ lần tạo trước?) — kiểm tra rồi xoá tay nếu không dùng"
+  _ROLLBACK="psql_admin -c 'DROP DATABASE IF EXISTS \"$name\" WITH (FORCE);' -c 'DROP ROLE IF EXISTS \"$name\";'"
   psql_admin >/dev/null <<SQL
 CREATE ROLE "$name" LOGIN PASSWORD '$pass';
 CREATE DATABASE "$name" OWNER "$name";
@@ -165,6 +197,7 @@ drop_postgres() {
 create_redis() {
   local name="$1" full="${2:-false}" pass keys chans; pass="$(gen_secret)"
   if [[ "$full" == true ]]; then keys="~*"; chans="&*"; else keys="~$name:*"; chans="&$name:*"; fi
+  _ROLLBACK="redis_admin ACL DELUSER $name; redis_cache_admin ACL DELUSER $name; redis_admin ACL SAVE; redis_cache_admin ACL SAVE"
   redis_both ACL SETUSER "$name" reset on ">$pass" "$keys" "$chans" +@all -@admin -@dangerous +info >/dev/null
   redis_both ACL SAVE >/dev/null
   ok "redis: ACL user '$name' trên redis + redis-cache (keys $keys)" >&2
@@ -200,7 +233,11 @@ drop_redis() {
 }
 
 create_rabbitmq() {
-  local name="$1" pass; pass="$(gen_secret)"
+  local name="$1" pass vhosts users; pass="$(gen_secret)"
+  vhosts="$(rmq list_vhosts --no-table-headers name)"; users="$(rmq list_users --no-table-headers)"
+  grep -qx "$name" <<<"$vhosts" && die "RabbitMQ đã có vhost '$name' (sót từ lần tạo trước?) — kiểm tra rồi xoá tay nếu không dùng"
+  awk '{print $1}' <<<"$users" | grep -qx "$name" && die "RabbitMQ đã có user '$name' (sót từ lần tạo trước?) — kiểm tra rồi xoá tay nếu không dùng"
+  _ROLLBACK="rmq delete_vhost $name; rmq delete_user $name"
   rmq add_vhost "$name" >/dev/null
   rmq add_user "$name" "$pass" >/dev/null
   rmq set_permissions -p "$name" "$name" ".*" ".*" ".*" >/dev/null
@@ -223,6 +260,9 @@ drop_rabbitmq() {
 
 create_minio() {
   local name="$1" bucket secret; bucket="$(bucket_of "$1")"; secret="$(gen_secret)"
+  _ROLLBACK="mc_admin admin user remove local $name; mc_admin admin policy remove local $name-rw; dc exec -T minio rm -f /tmp/policy-$name.json"
+  mc_admin ls "local/$bucket" >/dev/null 2>&1 \
+    || _ROLLBACK="$_ROLLBACK; mc_admin rb local/$bucket"   # bucket mới tạo -> xoá (rb không --force: chỉ xoá khi rỗng)
   printf '{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["s3:*"],"Resource":["arn:aws:s3:::%s","arn:aws:s3:::%s/*"]}]}' \
     "$bucket" "$bucket" | dc exec -T minio sh -c "cat > /tmp/policy-$name.json"
   mc_admin mb --ignore-existing "local/$bucket" >/dev/null
@@ -356,15 +396,19 @@ parse_services_arg() {  # "a,b c" -> kiểm tra hợp lệ, in ra "a b c"
 
 enable_services() {  # enable_services <name> <redis_full> <svc...>
   local name="$1" full="$2"; shift 2
-  local s tmp current; current="$(project_services "$name")"
-  tmp="$(mktemp)"; trap "rm -f '$tmp'" EXIT
+  local s current; current="$(project_services "$name")"
+  require_ready $(containers_of "$@")         # container chưa healthy -> dừng trước khi tạo gì
+  _ENABLE_TMP="$(mktemp)"; _ENABLE_PROJECT="$name"
   for s in "$@"; do
     if [[ " $current " == *" $s "* ]]; then warn "$s đã bật — bỏ qua"; continue; fi
-    "create_$s" "$name" "$full" > "$tmp"      # lệnh đơn -> set -e dừng ngay nếu lỗi
-    append_block "$name" "$s" "$(cat "$tmp")"
+    _ENABLING="$s"; _ROLLBACK=""             # lỗi từ đây -> _on_exit dọn phần tạo dở
+    "create_$s" "$name" "$full" > "$_ENABLE_TMP"   # lệnh đơn -> set -e dừng ngay nếu lỗi
+    append_block "$name" "$s" "$(cat "$_ENABLE_TMP")"
     current="$current $s"
     set_project_services "$name" $current
+    _ENABLING=""; _ROLLBACK=""
   done
+  rm -f "$_ENABLE_TMP"; _ENABLE_TMP=""
 }
 
 cmd_new() {
@@ -388,6 +432,7 @@ cmd_new() {
     services="$(choose_services "$DEFAULT_SERVICES")" || die "Huỷ."
   fi
   [[ -n "$services" ]] || die "Chưa chọn service nào."
+  require_ready $(containers_of $services)   # kiểm tra trước khi ghi file -> không để lại project rỗng
 
   log "Tạo project '$name': $services"
   umask 077
@@ -400,6 +445,7 @@ cmd_new() {
 INFRA_PROJECT=$name
 INFRA_SERVICES=
 EOF
+  _NEW_PROJECT="$name"                       # lỗi khi tạo service -> _on_exit xoá file nếu chưa bật được gì
   enable_services "$name" "$full" $services
   echo; ok "Xong. Credentials: $(env_file "$name")"; echo
   cat "$(env_file "$name")"

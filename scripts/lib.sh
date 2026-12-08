@@ -43,3 +43,30 @@ rmq() { dc exec -T rabbitmq rabbitmqctl -q "$@"; }
 mc_admin() {
   dc exec -T minio sh -c 'mc alias set local http://localhost:9000 "$MINIO_ROOT_USER" "$MINIO_ROOT_PASSWORD" >/dev/null && mc "$@"' mc "$@"
 }
+
+# Trạng thái 1 container service: healthy | starting | unhealthy | exited | ... | "không chạy"
+svc_state() {
+  local id; id="$(dc ps -q "$1" 2>/dev/null)"
+  [[ -n "$id" ]] || { echo "không chạy"; return 0; }
+  docker inspect -f '{{if ne .State.Status "running"}}{{.State.Status}}{{else if .State.Health}}{{.State.Health.Status}}{{else}}healthy{{end}}' \
+    "$id" 2>/dev/null || echo "không rõ"
+}
+
+# require_ready <service compose...> — dừng nếu container chưa healthy; đang "starting" thì đợi tối đa 60s.
+require_ready() {
+  docker info >/dev/null 2>&1 || die "Docker chưa chạy — mở Docker Desktop rồi thử lại"
+  local c i st bad=() waiting
+  for ((i = 0; i < 30; i++)); do
+    bad=(); waiting=false
+    for c in "$@"; do
+      st="$(svc_state "$c")"
+      [[ "$st" == healthy ]] && continue
+      bad+=("$c ($st)"); [[ "$st" == starting ]] && waiting=true
+    done
+    ((${#bad[@]})) || return 0
+    $waiting || break
+    ((i == 0)) && log "Đợi container sẵn sàng: ${bad[*]} ..."
+    sleep 2
+  done
+  die "Container chưa sẵn sàng: ${bad[*]} — chạy 'make up', xem 'make ps' / 'make logs <service>' rồi thử lại"
+}
